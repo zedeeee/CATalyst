@@ -263,6 +263,7 @@ def get_catia_usecases(
                 {
                     "interface": target_if,
                     "member": target_mbr,
+                    "query": target_q,
                     "source_filter": target_src,
                     "total_examples": 0,
                     "total_available": meta_res["total_available"],
@@ -277,6 +278,7 @@ def get_catia_usecases(
             {
                 "interface": target_if,
                 "member": target_mbr,
+                "query": target_q,
                 "source_filter": target_src,
                 "detail_mode": detail_norm,
                 "index_filter": idx_spec or None,
