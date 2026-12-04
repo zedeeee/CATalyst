@@ -99,7 +99,7 @@ _OPTION_FILE_RE = re.compile(
     r"(?i)(?:Option|Setting|ToolsOptions|Cui|Cust|Pref|Env|Catalog|DLName|Drafting|Assembly|Part|Knowledge)"
 )
 _NLS_KV_RE = re.compile(r'^\s*([A-Za-z0-9_.\-/]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?\s*$')
-_WS_RE = re.compile(r"[ \t\r\f\v]+")
+_WS_RE = re.compile(r"\s+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _MENTIONED_FILE_RE = re.compile(
     r"\b([A-Za-z0-9_\-]+\.(?:csv|CATScript|CATVbs|CATPart|CATProduct|catalog|CATDrawing|CATAnalysis|CATProcess|txt|xml|xls|xlsx|cgr|model))\b",
@@ -222,8 +222,45 @@ def build_module_sample_lookup(doc_root: Path) -> Dict[str, Dict[str, str]]:
     return lookup
 
 
+_BLOCK_TAGS = frozenset(
+    {
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "p",
+        "ul",
+        "ol",
+        "li",
+        "table",
+        "pre",
+        "blockquote",
+        "div",
+        "hr",
+        "dl",
+        "dt",
+        "dd",
+    }
+)
+_LAYOUT_ICON_MARKERS = (
+    "atarget.gif",
+    "awarning.gif",
+    "aprereq.gif",
+    "ascenari.gif",
+    "ainfo.gif",
+    "anote.gif",
+    "atip.gif",
+    "aendtask.gif",
+    "butix_",
+)
+_PUNCT_SPACE_RE = re.compile(r"\s+([,.;:!?])(?=\s|$)")
+
+
 def _clean_inline(text: str) -> str:
-    return _WS_RE.sub(" ", (text or "").replace("\xa0", " ")).strip()
+    s = _WS_RE.sub(" ", (text or "").replace("\xa0", " ")).strip()
+    return _PUNCT_SPACE_RE.sub(r"\1", s)
 
 
 def _extract_table_row_text(img_el: Any) -> str:
@@ -232,67 +269,334 @@ def _extract_table_row_text(img_el: Any) -> str:
         tr = tr.getparent()
     if tr is None:
         return ""
-    texts: List[str] = []
-    for td in tr.findall(".//td"):
-        t = _clean_inline(" ".join(td.itertext()))
-        if t:
-            texts.append(t)
-    return _clean_inline(" ".join(texts))
+    items: List[str] = []
+    for td in tr.findall("./td"):
+        if td.find(".//img") is not None and not _clean_inline(" ".join(td.itertext())):
+            continue
+        li_nodes = td.findall(".//li")
+        if li_nodes:
+            for li in li_nodes:
+                t = _clean_inline(" ".join(li.itertext()))
+                if t:
+                    items.append(t)
+        else:
+            t = _clean_inline(" ".join(td.itertext()))
+            if t:
+                items.append(t)
+    return "\n".join(items)
+
+
+def _render_inline_child(child: Any, parts: List[str], *, stop_at_blocks: bool = False) -> None:
+    tag = getattr(child, "tag", "")
+    if not isinstance(tag, str):
+        return
+    t = tag.lower()
+    if stop_at_blocks and t in _BLOCK_TAGS:
+        return
+    if t in ("script", "style", "noscript", "img"):
+        return
+    if t == "br":
+        parts.append(" ")
+    elif t in ("kbd", "code", "tt"):
+        inner = _clean_inline("".join(child.itertext()))
+        if inner:
+            inner_safe = inner.replace("`", "'")
+            parts.append(f" `{inner_safe}` ")
+    elif t in ("b", "strong"):
+        inner = _clean_inline("".join(child.itertext()))
+        if inner:
+            parts.append(f" **{inner}** ")
+    else:
+        if child.text:
+            parts.append(child.text)
+        for sub in child:
+            _render_inline_child(sub, parts, stop_at_blocks=stop_at_blocks)
+            if sub.tail:
+                parts.append(sub.tail)
+
+
+def _finalize_inline_parts(parts: List[str]) -> str:
+    cleaned = _clean_inline("".join(parts))
+    cleaned = re.sub(r"\(\s+(`[^`]+`|\*\*[^*]+\*\*)", r"(\1", cleaned)
+    cleaned = re.sub(r"(`[^`]+`|\*\*[^*]+\*\*)\s+([,.;:!?)])", r"\1\2", cleaned)
+    return cleaned
+
+
+def _render_inline(el: Any, *, stop_at_blocks: bool = False) -> str:
+    """Render inline HTML nodes preserving **bold** and `code/kbd` semantics without crossing into child blocks."""
+    parts: List[str] = []
+    if el.text:
+        parts.append(el.text)
+    for child in el:
+        _render_inline_child(child, parts, stop_at_blocks=stop_at_blocks)
+        if child.tail:
+            parts.append(child.tail)
+    return _finalize_inline_parts(parts)
+
+
+def _is_data_table(table_el: Any) -> bool:
+    """Distinguish true tabular data (parameters, options, matrices) from Dassault layout tables."""
+    if table_el.xpath(".//table | .//h1 | .//h2 | .//h3 | .//h4 | .//ol | .//ul | .//pre"):
+        return False
+    for img in table_el.xpath(".//img[@src]"):
+        src_low = (img.attrib.get("src") or "").lower()
+        if any(marker in src_low for marker in _LAYOUT_ICON_MARKERS):
+            return False
+
+    rows = table_el.xpath("./tr | ./thead/tr | ./tbody/tr")
+    if len(rows) < 2:
+        return False
+
+    has_header = bool(table_el.xpath("./thead | ./tr/th | ./tbody/tr/th"))
+    border_attr = (table_el.attrib.get("border") or "").strip()
+    has_visible_border = border_attr not in ("", "0")
+
+    row_widths: List[int] = []
+    cell_lengths: List[int] = []
+    for tr in rows:
+        cells = tr.xpath("./td | ./th")
+        non_empty = 0
+        for c in cells:
+            txt = _render_inline(c)
+            if txt:
+                non_empty += 1
+                cell_lengths.append(len(txt))
+        if non_empty > 0:
+            row_widths.append(len(cells))
+
+    if len(row_widths) < 2 or max(row_widths, default=0) < 2:
+        return False
+    if has_header or has_visible_border:
+        return True
+    avg_len = sum(cell_lengths) / max(1, len(cell_lengths))
+    return len(set(row_widths)) == 1 and avg_len <= 90
+
+
+def _render_gfm_table(table_el: Any, indent: str = "") -> str:
+    rows = table_el.xpath("./tr | ./thead/tr | ./tbody/tr")
+    matrix: List[List[str]] = []
+    for tr in rows:
+        cells = tr.xpath("./td | ./th")
+        row_vals = [_render_inline(c).replace("|", "\\|") for c in cells]
+        if any(row_vals):
+            matrix.append(row_vals)
+    if not matrix:
+        return ""
+    col_count = max(len(r) for r in matrix)
+    norm_rows = [r + [""] * (col_count - len(r)) for r in matrix]
+    # Drop columns that are completely empty (e.g., icon-only toolbar columns)
+    active_cols = [c for c in range(col_count) if any(r[c] for r in norm_rows)]
+    if not active_cols:
+        return ""
+    if len(active_cols) == 1:
+        col_idx = active_cols[0]
+        return "\n".join(f"{indent}- {r[col_idx]}" for r in norm_rows if r[col_idx])
+    trimmed = [[r[c] for c in active_cols] for r in norm_rows]
+    header = "| " + " | ".join(trimmed[0]) + " |"
+    sep = "| " + " | ".join([":---"] * len(active_cols)) + " |"
+    body_lines = ["| " + " | ".join(r) + " |" for r in trimmed[1:]]
+    all_lines = [f"{indent}{ln}" for ln in ([header, sep] + body_lines)]
+    return "\n".join(all_lines)
+
+
+def _row_callout_prefix(tr: Any) -> str:
+    for td in tr.xpath("./td"):
+        for img in td.xpath("./img[@src] | ./p/img[@src] | ./a/img[@src]"):
+            src_low = (img.attrib.get("src") or "").lower()
+            if "awarning.gif" in src_low:
+                return "**Warning:** "
+            if "atip.gif" in src_low or "anote.gif" in src_low:
+                return "**Note:** "
+    return ""
+
+
+def _render_list(list_el: Any, ordered: bool, indent_level: int = 0) -> List[str]:
+    out: List[str] = []
+    indent = "  " * indent_level
+    counter = 1
+    for li in list_el:
+        tag = getattr(li, "tag", "")
+        if not isinstance(tag, str) or tag.lower() != "li":
+            continue
+        val_attr = (li.attrib.get("value") or "").strip()
+        if ordered and val_attr.isdigit():
+            counter = int(val_attr)
+        prefix = f"{counter}. " if ordered else "- "
+        if ordered:
+            counter += 1
+
+        # Separate leading inline/first-p text from trailing sub-blocks (tables, nested lists, extra paragraphs)
+        sub_indent = "   " if ordered else "  "
+        lead_text = ""
+        sub_blocks: List[str] = []
+        consumed_first_p = False
+
+        inline_buf: List[str] = []
+        if li.text:
+            inline_buf.append(li.text)
+
+        def _flush_inline_to_sub_or_lead() -> None:
+            nonlocal lead_text
+            txt = _finalize_inline_parts(inline_buf)
+            inline_buf.clear()
+            if not txt:
+                return
+            if not lead_text:
+                lead_text = txt
+            else:
+                sub_blocks.append(f"{indent}{sub_indent}{txt}")
+
+        for child in li:
+            ctag = getattr(child, "tag", "")
+            if not isinstance(ctag, str):
+                if child.tail:
+                    inline_buf.append(child.tail)
+                continue
+            ct = ctag.lower()
+            if ct in ("script", "style", "noscript"):
+                continue
+            if ct == "p" and not consumed_first_p and not lead_text and not _clean_inline("".join(inline_buf)):
+                consumed_first_p = True
+                # Only use first <p> as lead if it has no child blocks
+                if not child.xpath(".//table | .//ul | .//ol | .//pre"):
+                    lead_text = _render_inline(child)
+                else:
+                    _flush_inline_to_sub_or_lead()
+                    _walk_container(child, sub_blocks, indent_level=indent_level + 1)
+            elif ct in _BLOCK_TAGS:
+                _flush_inline_to_sub_or_lead()
+                _walk_element(child, sub_blocks, indent_level=indent_level + 1)
+            else:
+                _render_inline_child(child, inline_buf)
+            if child.tail:
+                inline_buf.append(child.tail)
+
+        _flush_inline_to_sub_or_lead()
+
+        if lead_text:
+            out.append(f"{indent}{prefix}{lead_text}")
+            out.extend(sub_blocks)
+        elif sub_blocks:
+            first_blk = sub_blocks[0].lstrip()
+            out.append(f"{indent}{prefix}{first_blk}")
+            out.extend(sub_blocks[1:])
+    return out
+
+
+def _walk_container(container: Any, blocks: List[str], indent_level: int = 0) -> None:
+    """Stream-walk mixed inline/block children so lead text before nested lists/tables is preserved without duplication."""
+    indent = "  " * indent_level
+    inline_parts: List[str] = []
+    if container.text:
+        inline_parts.append(container.text)
+
+    def _flush_inline() -> None:
+        if not inline_parts:
+            return
+        txt = _finalize_inline_parts(inline_parts)
+        inline_parts.clear()
+        if txt:
+            blocks.append(f"{indent}{txt}")
+
+    for child in container:
+        ctag = getattr(child, "tag", "")
+        if not isinstance(ctag, str):
+            if child.tail:
+                inline_parts.append(child.tail)
+            continue
+        ct = ctag.lower()
+        if ct in ("script", "style", "noscript"):
+            continue
+        if ct in _BLOCK_TAGS:
+            _flush_inline()
+            _walk_element(child, blocks, indent_level=indent_level)
+        else:
+            _render_inline_child(child, inline_parts)
+        if child.tail:
+            inline_parts.append(child.tail)
+    _flush_inline()
+
+
+def _walk_element(el: Any, blocks: List[str], indent_level: int = 0) -> None:
+    tag = getattr(el, "tag", "")
+    if not isinstance(tag, str):
+        return
+    t = tag.lower()
+    indent = "  " * indent_level
+
+    if t in ("h1", "h2", "h3", "h4", "h5", "h6"):
+        txt = _render_inline(el)
+        if txt:
+            lvl = min(4, int(t[1]))
+            blocks.append(f"{'#' * lvl} {txt}")
+    elif t == "pre":
+        code_txt = (el.text_content() or "").replace("\xa0", " ").strip("\r\n")
+        if code_txt:
+            blocks.append(f"{indent}```\n{code_txt}\n{indent}```")
+    elif t == "ul":
+        items = _render_list(el, ordered=False, indent_level=indent_level)
+        if items:
+            blocks.append("\n".join(items))
+    elif t == "ol":
+        items = _render_list(el, ordered=True, indent_level=indent_level)
+        if items:
+            blocks.append("\n".join(items))
+    elif t == "table":
+        if _is_data_table(el):
+            tbl_md = _render_gfm_table(el, indent=indent)
+            if tbl_md:
+                blocks.append(tbl_md)
+        else:
+            for tr in el.xpath("./tr | ./thead/tr | ./tbody/tr"):
+                callout = _row_callout_prefix(tr)
+                row_blocks: List[str] = []
+                for td in tr.xpath("./td | ./th"):
+                    _walk_container(td, row_blocks, indent_level=indent_level)
+                if callout and row_blocks:
+                    quoted: List[str] = []
+                    for blk_idx, blk in enumerate(row_blocks):
+                        sub_lines = blk.splitlines() or [blk]
+                        for ln_idx, sub_ln in enumerate(sub_lines):
+                            clean_sub = sub_ln.lstrip()
+                            if blk_idx == 0 and ln_idx == 0:
+                                quoted.append(f"{indent}> {callout}{clean_sub}")
+                            else:
+                                quoted.append(f"{indent}> {clean_sub}")
+                    row_blocks = ["\n".join(quoted)]
+                blocks.extend(row_blocks)
+    elif t == "hr":
+        blocks.append("---")
+    elif t == "blockquote":
+        inner_blocks: List[str] = []
+        _walk_container(el, inner_blocks, indent_level=0)
+        if inner_blocks:
+            blocks.extend(inner_blocks if indent_level > 0 else [f"{indent}{b}" for b in inner_blocks])
+    elif t in ("p", "div", "dt", "dd", "dl", "body"):
+        _walk_container(el, blocks, indent_level=indent_level)
 
 
 def _node_to_markdown(root_el: Any) -> str:
-    lines: List[str] = []
-
     for bad in root_el.xpath(".//script | .//style | .//noscript"):
         parent = bad.getparent()
         if parent is not None:
             parent.remove(bad)
 
-    for el in root_el.iter():
-        tag = getattr(el, "tag", "")
-        if not isinstance(tag, str):
-            continue
-        t = tag.lower()
-        if t in ("h1", "h2", "h3", "h4"):
-            txt = _clean_inline(" ".join(el.itertext()))
-            if txt:
-                lvl = int(t[1])
-                lines.append(f"\n{'#' * lvl} {txt}\n")
-        elif t == "pre":
-            code_txt = (el.text_content() or "").replace("\xa0", " ").strip("\r\n")
-            if code_txt:
-                lines.append(f"\n```\n{code_txt}\n```\n")
-        elif t == "li":
-            txt = _clean_inline(" ".join(el.itertext()))
-            if txt:
-                lines.append(f"- {txt}")
-        elif t == "p":
-            parent = el.getparent()
-            if parent is not None and getattr(parent, "tag", "").lower() == "li":
-                continue
-            txt = _clean_inline(" ".join(el.itertext()))
-            if txt:
-                lines.append(txt)
-        elif t == "td":
-            if not el.xpath(".//p | .//li | .//h1 | .//h2 | .//h3 | .//h4 | .//pre | .//table"):
-                txt = _clean_inline(" ".join(el.itertext()))
-                if txt and len(txt) > 1:
-                    lines.append(txt)
+    blocks: List[str] = []
+    _walk_container(root_el, blocks, indent_level=0)
 
-    if not lines:
+    if not blocks:
         return _clean_inline(root_el.text_content() or "")
 
     deduped: List[str] = []
     prev = ""
-    for ln in lines:
-        s = ln.strip()
+    for blk in blocks:
+        s = blk.strip()
         if not s or s == prev:
             continue
-        deduped.append(ln)
+        deduped.append(blk)
         prev = s
 
-    joined = "\n".join(deduped)
-    return _MULTI_NL_RE.sub("\n\n", joined).strip()
+    return _MULTI_NL_RE.sub("\n\n", "\n\n".join(deduped)).strip()
 
 
 def _resolve_rel_href(rel_parent: Path, raw_href: str) -> Optional[str]:

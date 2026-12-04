@@ -31,8 +31,8 @@ CATalyst 采用**纯只读知识平面**设计（不耦合实时 `win32com` 会�
 | `build.py` | 核心 COM API 数据库构建器（生成 `dist/catalyst.db` + 8 项冒烟测试） |
 | `build_docs.py` | 可选离线文档/设置/样板构建器与路径绑定工具（生成 `dist/local/catalyst_docs.db`） |
 | `catalyst_cli.py` | 与 MCP 10 工具完全对称的本地 CLI 入口（含 `path` 对象导航子命令） |
-| `src/parser/` | `chm_unpacker.py`、`html_parser.py`（提取完整成员 `<dl><dd>` / `Parameters` / `Returns`）、`inheritance.py`、`usecase_parser.py`、`builder.py`、`docs_parser.py`、`docs_builder.py` |
-| `src/engine/` | `db.py`（核心库查询 + 自适应粒度 + FTS5 检索 + 配方热加载）、`docs_db.py`、`formatter.py`（紧凑 JSON 序列化 + CHM 截断文本清洗 + IDL 极简签名卡渲染）、`object_graph.py`（COM 对象模型有向图与最短路径寻路）、`pitfalls.py`（热加载 `data/pitfalls.json`）、`caveat_miner.py`（静态约束挖掘）、`linkage_builder.py`（返回类型传播反向索引）、`synonyms.py`、`text_utils.py`、`local_config.py`、`search_grammar.py` |
+| `src/parser/` | `chm_unpacker.py`、`html_parser.py`（提取完整成员 `<dl><dd>` / `Parameters` / `Returns`）、`inheritance.py`、`usecase_parser.py`、`builder.py`、`docs_parser.py`（递归块级 DOM 遍历、区分排版表与 GFM 数据表、保留 `<ol>`/`<kbd>`/`<b>` 语义）、`docs_builder.py` |
+| `src/engine/` | `db.py`（核心库查询 + 单点无损精查 + 配方/用例按序切片 + FTS5 检索 + 真实总数统计）、`docs_db.py`（离线文档渐进式 TOC 与 `#N` 章节切片 + 样板定向抽取 + 真实总数统计）、`formatter.py`（三态格式路由 `card`/`json`/`compact_json` + TOC 提炼卡 + 零静默丢失索引提示 + 文档排版清洗）、`object_graph.py`（COM 对象模型有向图与最短路径寻路）、`pitfalls.py`（热加载 `data/pitfalls.json`）、`caveat_miner.py`（静态约束挖掘）、`linkage_builder.py`（返回类型传播反向索引）、`synonyms.py`、`text_utils.py`、`local_config.py`、`search_grammar.py` |
 | `src/tools/` | `linkage_diff_reporter.py`（官方文档/样板源码穿透覆盖率对比看板生成器） |
 | `src/mcp/server.py` | FastMCP / MCP Server，暴露 10 个只读工具 |
 | `skills/catalyst-query/SKILL.md` | 跨项目 Agent Skill 定义 |
@@ -52,7 +52,7 @@ CATalyst 采用**纯只读知识平面**设计（不耦合实时 `win32com` 会�
 
 ### 2.2 `dist/local/catalyst_docs.db`（可选离线文档扩展库）
 - `metadata`：记录 `catia_release`（如 `B27`）、`portable_relative_paths = true`、页数/条目统计；**不存储任何本机绝对路径**。
-- `doc_pages` + `doc_pages_fts`（External Content FTS5）：解析 `Bxxdoc/English/online/` HTML 页面、TOC 层级、`<a name="ix-...">` 索引词、警告框、`linked_docs`、`linked_files` 与图片相对路径。
+- `doc_pages` + `doc_pages_fts`（External Content FTS5）：通过块级递归遍历解析 `Bxxdoc/English/online/` HTML 为结构化 Markdown（支持 `<ol>` 有序步骤、`<kbd>`/`<b>` 行内语义与 GFM 数据表），并提取 TOC 层级、`<a name="ix-...">` 索引词、警告框、`linked_docs`、`linked_files` 与图片相对路径。
 - `catnls_entries` + `catnls_fts`：解析 `win_b64/resources/msgcatalog/*.CATNls` 文案与 `*.CATRsc` 快捷键（`.Accelerator`），通过 `entry_kind`（`option` / `header` / `accelerator` / `ui`）区分配置项、GUI Command Header ID 与快捷键（老库首次查询 `accelerators` 时自动增量自愈导入 `*.CATRsc`，无需重编 HTML）。
 - `samples` + `samples_fts`：文本样板存正文 + 相对路径；二进制 CAD 样板（`.CATPart`/`.CATProduct`/`.catalog` 等）仅索引元信息与相对路径。
 - `doc_api_links`：官方样板宏与 HTML 用例文档的 COM API 反向索引表（存储 `interface_name`, `member_name`, `target_type`, `ref_id`, `rel_path`, `line_no`, `code_snippet`, `official_note`；支持自愈按需构建）。在 `get_catia_interface` 查询时自动挂载，解冻孤儿接口实战代码。

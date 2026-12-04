@@ -75,7 +75,7 @@ def test_docs_db_api_linkages():
 
 
 def test_mcp_get_catia_interface_enrichment():
-    raw_json = get_catia_interface("Material", member_name="PutIcon")
+    raw_json = get_catia_interface("Material", member_name="PutIcon", output_format="json")
     data = json.loads(raw_json)
     assert not data.get("isError")
     assert data["name"] == "Material"

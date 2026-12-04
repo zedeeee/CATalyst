@@ -49,10 +49,10 @@ CATalyst enforces a **strict read-only knowledge plane** (zero live `win32com` c
 ### Key Architectural Breakthroughs
 
 - **Zero-Hallucination API Ground Truth**: Recursively fuses parent inheritance chains (`Pad -> Prism -> SketchBasedShape -> Shape -> AnyObject`), extracts full CHM member `<dl><dd>` descriptions / `Parameters:` / `Returns:` / `Role:`, builds a 6,871-edge **COM Object Model Graph** (`from_interface` shortest access chain), and supports CamelCase + bilingual CAD synonyms, bidirectional enum lookup, `Selection.Search` grammar, and `pywin32` `[out]` / `CATSafeArrayVariant` calling hints.
-- **Token-Efficient Adaptive Output & Round-Trip Elimination**: Cuts MCP output size by **58%–88%** without losing signature precision — strips JSON whitespace/empty keys, folds `AnyObject` boilerplate in overview mode (`omitted_base_members`), renders typed single-line signatures (`detail="auto|summary|compact|full"` + optional `output_format="card"` IDL cards), supports wildcard/comma member filtering (`*Fillet*`), inlines Enum definitions (`referenced_enums`), and fuses terminal creator signatures directly into `navigation_path` (`AddNewPad(iSketch: Sketch, iHeight: double) -> Pad`) to eliminate extra tool round-trips.
+- **Token-Efficient Adaptive Output & Round-Trip Elimination**: Cuts MCP output size by **58%–88%** without losing signature precision — defaults all 10 MCP tools to human- and token-friendly Markdown/IDL `card` formatting (eliminating escaped `\n` and repeated path prefixes) while supporting on-demand `output_format="json"` (multiline indented) and `output_format="compact_json"` (single-line) for programmatic parsing, folds `AnyObject` boilerplate in overview mode (`omitted_base_members`), renders typed single-line signatures (`detail="auto|summary|compact|full"`), supports wildcard/comma member filtering (`*Fillet*`), inlines Enum definitions (`referenced_enums`), and fuses terminal creator signatures directly into `navigation_path` (`AddNewPad(iSketch: Sketch, iHeight: double) -> Pad`) to eliminate extra tool round-trips.
 - **Method-Level Calling Constraints & Caveats**: Hot-loads verified calling caveats (`data/pitfalls.json` + static `CaveatMiner`) for APIs where Dassault's underlying C++ implementation diverges from IDL declarations (e.g., `Material.PutIcon` requiring a directory path ending with `\` to prevent `E_FAIL`). Emits structured `pitfall_warning` blocks with root-cause analysis and verified safe calling patterns.
 - **Official Sample Code & Doc Linkage Reverse Index**: Direct call-site mapping with return-type propagation across 2,415 sample scripts and 12,179 doc pages, uncovering 14,508 verified call sites and unfreezing 78+ previously unreferenced interfaces with exact line-number context.
-- **2.24 GB Offline Docs Compressed to Sub-10ms FTS5**: Multiprocess `lxml` ETL parses 12,500+ HTML pages in seconds, extracts Dassault's native `CATIA_P3_TOC.xml` hierarchy, `<a name="ix-...">` index tags, `<a name="ToolsOptions...">` anchors, `awarning.gif` official pitfalls, `linked_docs` cross-references, `linked_files`, and content screenshots — stored via SQLite FTS5 External Content Tables (no duplicate text storage) with BM25 column weighting and CamelCase fallback (`FavoriteCatalog` -> `Favorite Catalog`).
+- **2.24 GB Offline Docs Compressed to Sub-10ms FTS5**: Multiprocess `lxml` ETL parses 12,500+ HTML pages in seconds into structured Markdown (converting `<ol>` task steps, `<kbd>`/`<b>` inline semantics, and data tables into GFM tables while unwrapping Dassault layout tables and deduping nested blocks), extracts Dassault's native `CATIA_P3_TOC.xml` hierarchy, `<a name="ix-...">` index tags, `<a name="ToolsOptions...">` anchors, `awarning.gif` official pitfalls, `linked_docs` cross-references, `linked_files`, and content screenshots — stored via SQLite FTS5 External Content Tables (no duplicate text storage) with BM25 column weighting and CamelCase fallback (`FavoriteCatalog` -> `Favorite Catalog`).
 - **100% Portable Relative-Path Index**: `catalyst_docs.db` stores **zero machine-specific absolute paths** (`portable_relative_paths: true`) and carries a `catia_release` watermark (e.g., `B27`). Configure `CATALYST_DOC_ROOT` / `CATALYST_INSTALL_ROOT` in MCP `env` on any machine and CATalyst dynamically resolves local `abs_path` for HTML pages, embedded screenshots (for multimodal `read_file` inspection), text `.csv`/`.CATScript`/`.xml` samples, and binary `.CATPart`/`.CATProduct`/`.catalog` templates.
 - **Dual-Track Industrial Recipes**: Bundles kernel-verified `win32com` engineering recipes (headless `CNEXT -batch` Catalog creation, `CATBatGenXMLSet`/`CATBatImpXMLSet` `.CATSettings` XML round-trip, `.txt` DesignTable CRLF guard, `Relation.Hidden` encapsulation, Catalog 3-mode architecture, STEP batch export, BOM/Inertia, Bounding Box, Drafting Title Block).
 - **Graceful Plug-and-Play**: Without `catalyst_docs.db`, the 6 core API/Recipe tools work out of the box with zero configuration; once built locally, all 4 offline doc/settings/sample tools activate seamlessly.
@@ -63,7 +63,7 @@ CATalyst enforces a **strict read-only knowledge plane** (zero live `win32com` c
 
 - **Local Database Initialization**: Core (`dist/catalyst.db`) and optional offline docs (`dist/local/catalyst_docs.db`) databases are built locally from your machine's CATIA V5 documentation and kept out of Git via `.gitignore`.
 - **Upgrading Existing Databases**:
-  - `v0.3.0` → `v0.3.1`: **No database rebuild required** (zero schema changes — simply refresh/restart your MCP server).
+  - `v0.3.x` → `v0.4.0`: **Rebuild `dist/local/catalyst_docs.db`** via `uv run python build_docs.py` to regenerate Markdown page bodies with the upgraded block/inline HTML-to-Markdown parser (ordered steps, `<kbd>`/`<code>`, GFM tables, and accurate `#N` section TOC slicing). `dist/catalyst.db` requires **no rebuild** (simply restart/reload your MCP server).
   - `v0.2.x` → `v0.3.x`: **Rebuild `dist/catalyst.db`** via `uv run python build.py` to populate `object_edges` and member descriptions (`catalyst_docs.db` auto-heals `doc_api_links` on first query without re-unpacking `Bxxdoc`).
 - **Isolated Virtual Environment by Default**: Always use `uv sync` / `uv run` (project-local `.venv/`). `build.py` and `build_docs.py` warn if invoked under global Python.
 - **Zero System Side-Effects**: Builders print resolved paths before reading local CATIA folders and never modify system `PATH`, Windows Registry, or CATIA installation directories.
@@ -185,8 +185,8 @@ Optional environment overrides:
 - `CATALYST_DB_PATH`: Custom path to `catalyst.db`.
 - `CATALYST_DOCS_DB_PATH`: Custom path to a shared/relocated `catalyst_docs.db`.
 - `CATALYST_7Z_PATH`: Custom path to `7z`/`7za` executable.
-- `CATALYST_OUTPUT_FORMAT`: Default format for `get_catia_interface` (`json` default compact JSON, or `card` for ultra-dense IDL text cards).
-- `CATALYST_PRETTY_JSON`: Set to `1` to re-enable `indent=2` JSON formatting for human debugging.
+- `CATALYST_OUTPUT_FORMAT`: Default output format across all 10 MCP tools (`card` human-friendly Markdown/IDL default, `json` multiline indented JSON, or `compact_json` single-line JSON).
+- `CATALYST_PRETTY_JSON`: Legacy switch (`1` upgrades `compact_json` to multiline `json`).
 
 ---
 
@@ -194,16 +194,16 @@ Optional environment overrides:
 
 | Category | Tool | Purpose |
 | :--- | :--- | :--- |
-| **COM API** | `get_catia_interface` | Adaptive interface lookup (`detail`: `auto`/`summary`/`compact`/`full`; `output_format`: `json`/`card`): supports exact/comma/wildcard `member_name` filtering (`*Fillet*`), base-member folding, `from_interface` navigation with terminal constructor signature, inline `referenced_enums`, implementation caveats (`pitfall_warning`), and linked official docs/samples |
-| **COM API** | `search_catia_api` | FTS5 BM25 search across interfaces, enums, properties, and methods (`detail`: `full`/`compact`, `include_cross_links`, `include_catnls` for opt-in Command Header/shortcut lookup) |
-| **COM API** | `get_catia_enum` | Bidirectional enum lookup by enum name, integer value, or member name |
-| **COM API** | `get_catia_usecases` | Dual-track official VBScript tutorials + community Python `win32com` examples |
-| **COM API** | `search_catia_recipes` | Natural-language BM25 search over curated industrial automation recipes |
+| **COM API** | `get_catia_interface` | Adaptive interface lookup (`detail`: `auto`/`summary`/`compact`/`full`; `output_format`: `card`/`json`/`compact_json`): compact overview TOC + 100% lossless single-member spec (`member_name`), `omitted_enums` & `Docs(Shown/Total)` transparency, `from_interface` navigation, caveats (`pitfall_warning`), and linked docs/samples |
+| **COM API** | `search_catia_api` | FTS5 BM25 search across interfaces, enums, properties, and methods (`detail`: `full`/`compact`, true `total_available`/`has_more`, `include_cross_links`, `include_catnls`) |
+| **COM API** | `get_catia_enum` | Bidirectional enum lookup by enum name, numeric value, or member name (`detail`: `auto`/`full` for untruncated descriptions) |
+| **COM API** | `get_catia_usecases` | Dual-track official VBScript tutorials + community Python `win32com` examples (`detail`: `auto`/`toc`/`full`, `index="N"` lossless extraction) |
+| **COM API** | `search_catia_recipes` | Natural-language BM25 search over curated industrial automation recipes (`detail`: `auto`/`toc`/`full`, `index="N"` extraction) |
 | **COM API** | `get_catia_search_syntax` | Exact `Selection.Search` workbench prefixes and query grammar |
-| **Offline Docs** | `search_catia_docs` | BM25 search over User's Guide, `Tools > Options`, and Automation articles (`category`/`module`/`solution` filters, `include_snippet=False` compact index mode) |
-| **Offline Docs** | `get_catia_doc_page` | Clean Markdown page body, section slicing, official warnings, `linked_docs`, `linked_files`, and resolved screenshot `abs_path` |
-| **Settings & Cmds** | `search_catia_settings` | Scoped search across `*.CATNls` & `*.CATRsc` (`scope`: `all`/`options`/`headers`/`accelerators`) for `Tools > Options`, Command Header IDs (`OpenInNewWnd`), and shortcuts (`Ctrl+N`), with optional `include_related_docs` |
-| **Samples** | `search_catia_samples` | Search official text samples (`.csv`, `.CATScript`, `.txt`, `.xml`) + binary CAD templates (`source`: `all`/`doc_samples`/`startup`) with resolved `abs_path` |
+| **Offline Docs** | `search_catia_docs` | BM25 search over User's Guide, `Tools > Options`, and Automation articles (`category`/`module`/`solution` filters, `total_available`/`has_more`, `include_snippet=False` compact index) |
+| **Offline Docs** | `get_catia_doc_page` | Progressive TOC (`view`: `auto`/`toc`/`full`/`warnings`/`assets`), 100% section slicing (`section="#N"` or heading with ambiguous-match hints), `linked_docs`, `linked_files`, and resolved screenshot `abs_path` |
+| **Settings & Cmds** | `search_catia_settings` | Scoped search across `*.CATNls` & `*.CATRsc` (`scope`: `all`/`options`/`headers`/`accelerators`) with `total_nls_available`/`has_more` and optional `include_related_docs` |
+| **Samples** | `search_catia_samples` | Search official text & binary CAD samples (`source`: `all`/`doc_samples`/`startup`), preview `total_lines`/`total_chars`, and targeted `sample_id` + `start_line`/`end_line` extraction |
 
 ---
 

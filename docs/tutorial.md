@@ -120,3 +120,5 @@ AI Agent 会自动在后台串联调用：
 2. `search_catia_recipes(query="export step")` 获取工业级 `win32com` 导出模式；
 3. 若涉及 `Tools > Options` 或批处理协议，再自动调用 `search_catia_docs` / `search_catia_settings` / `search_catia_samples`；
 4. 输出经过签名核验的可执行脚本。
+
+> **输出格式与两阶段下钻提示**：全部 10 个 MCP 工具默认输出人类友好的 `card`（Markdown / IDL 卡片），长文档（`get_catia_doc_page`）与多命中用例会自动先返回目录 TOC，再按 `section="#N"`、`member_name` 或 `index="N"` 精准拉取 100% 全量内容；需要严格程序解析时可传 `output_format="json"`（多行缩进）或 `"compact_json"`（单行紧凑）。

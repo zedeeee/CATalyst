@@ -49,10 +49,10 @@ CATalyst 严格坚守**纯只读知识大脑定位**（不耦合任何活体 `wi
 ### 核心能力与突破
 
 - **零幻觉 COM API 真理源**：自动递归融合继承链（`Pad -> Prism -> SketchBasedShape -> Shape -> AnyObject`）并完整提取 CHM 成员 `<dl><dd>` 说明 / `Parameters:` / `Returns:` / `Role:`；内置 6,871 条边构成的 **COM 对象导航图**（`from_interface` 最短调用链寻路），支持驼峰切词与 CAD 双语同义词检索、Enum 双向反查、`Selection.Search` 精确语法及 `pywin32` `[out]` / `CATSafeArrayVariant` 提示。
-- **自适应高密输出与零往返直出**：单次接口返回体积压缩 **58%–88%** 且零签名精度损失——默认去缩进与空值键、Overview 自动折叠 `AnyObject` 样板（`omitted_base_members`）并将成员降维为单行强类型签名（`detail="auto|summary|compact|full"` + 可选 `output_format="card"` IDL 极简卡片）；支持通配符/逗号成员过滤（`*Fillet*`）、自动内联 `referenced_enums` 枚举值、并在 `navigation_path` 直接融合终点构造器参数签名（如 `AddNewPad(iSketch: Sketch, iHeight: double) -> Pad`），消除额外工具往返。
+- **自适应高密输出与零往返直出**：单次接口返回体积压缩 **58%–88%** 且零签名精度损失——全部 10 个 MCP 工具默认输出可读且省 Token 的 Markdown/IDL `card` 排版卡片（去除转义 `\n` 与重复路径前缀），并支持按需指定 `output_format="json"`（多行缩进）或 `"compact_json"`（单行紧凑）供程序精准解析；Overview 自动折叠 `AnyObject` 样板（`omitted_base_members`）并将成员降维为单行强类型签名（`detail="auto|summary|compact|full"`），支持通配符/逗号成员过滤（`*Fillet*`）、自动内联 `referenced_enums` 枚举值、并在 `navigation_path` 直接融合终点构造器参数签名（如 `AddNewPad(iSketch: Sketch, iHeight: double) -> Pad`），消除额外工具往返。
 - **方法级调用约束与已知实现差异 (Known Implementation Caveats)**：通过外置规则库 `data/pitfalls.json` 与静态挖掘器 `CaveatMiner`，针对达索底层实现与 IDL 声明存在契约背离的高危接口（如 `Material.PutIcon` 强求以反斜杠结尾的目录路径防 `E_FAIL`、批处理无头限制、文件锁死等）自动挂载 `pitfall_warning` 与安全调用范式。
 - **官方源码与用例双向穿透引擎 (Doc & Sample Code Linkage)**：结合返回值类型传播与散文降噪，建立 2,415 个官方样板宏与 12,179 篇 HTML 的反向索引，定位 14,508 处实战调用行号并解冻 78+ 个原零用例接口。
-- **2.24 GB 官方离线手册秒级建库、亚 10ms 检索**：多进程 `lxml` 流水线数秒解析 12,500+ 页 HTML，原生榨干达索 `CATIA_P3_TOC.xml` 产品分类树、`<a name="ix-...">` 官方索引词、`<a name="ToolsOptions...">` 选项锚点、`awarning.gif` 官方避坑警告、页面间 `linked_docs` 跳转、`linked_files` 关联样板及有效截图；基于 SQLite FTS5 External Content Table（正文零双份冗余）+ BM25 列权重倾斜 + CamelCase 自动切词回退（搜 `FavoriteCatalog` 自动命中 `Favorite Catalog`）。
+- **2.24 GB 官方离线手册秒级建库、亚 10ms 检索**：多进程 `lxml` 流水线数秒将 12,500+ 页 HTML 解析为结构化 Markdown（自动区分达索排版表与 GFM 数据表，还原 `<ol>` 有序步骤、`<kbd>`/`<b>` 行内语义并消除嵌套重复段落），原生榨干达索 `CATIA_P3_TOC.xml` 产品分类树、`<a name="ix-...">` 官方索引词、`<a name="ToolsOptions...">` 选项锚点、`awarning.gif` 官方避坑警告、页面间 `linked_docs` 跳转、`linked_files` 关联样板及有效截图；基于 SQLite FTS5 External Content Table（正文零双份冗余）+ BM25 列权重倾斜 + CamelCase 自动切词回退（搜 `FavoriteCatalog` 自动命中 `Favorite Catalog`）。
 - **100% 纯相对路径可移植库**：`catalyst_docs.db` **不写入任何机器绝对路径**（`portable_relative_paths: true`），内置 `catia_release` 版本水印（如 `B27`）。在任意机器只需于 MCP `env` 配置 `CATALYST_DOC_ROOT` / `CATALYST_INSTALL_ROOT`，运行时自动展开本机 `abs_path`——HTML 原页、有效截图（供多模态 Agent 按需 `read_file` 看图）、文本样板（`.csv`/`.CATScript`/`.xml`）及二进制 CAD 样板（`.CATPart`/`.CATProduct`/`.catalog`）全链路直达。
 - **真机实锤工业 Recipe 库**：内置多条经过 CATIA 内核实测验证的避坑配方（无头 `CNEXT -batch` 建 Catalog 避开空 `章节.1` 根坑、`CATBatGenXMLSet`/`CATBatImpXMLSet` `.CATSettings` XML 往返、`.txt` DesignTable 强制 CRLF 防静默失步、`Relation.Hidden` 封装与 `Product.Source`、Catalog 三模入库与 PKT `Document Template` 边界、STEP 批量导出、BOM/Inertia、Bounding Box、工程图 Title Block）。
 - **优雅降级即插即用**：未构建 `catalyst_docs.db` 时，核心 6 个 API/Recipe 工具零配置开箱即用；本地建好扩展库后，新增 4 个离线文档/配置/样板工具自动激活。
@@ -63,7 +63,7 @@ CATalyst 严格坚守**纯只读知识大脑定位**（不耦合任何活体 `wi
 
 - **本地按需构建**：核心库（`dist/catalyst.db`）与可选离线文档库（`dist/local/catalyst_docs.db`）均在本地由本机 CATIA V5 文档生成，并由 `.gitignore` 忽略。
 - **老版本升级与数据库兼容性**：
-  - `v0.3.0` → `v0.3.1`：**无需重编数据库**（零表结构变更，直接刷新重启 MCP 进程即可生效）。
+  - `v0.3.x` → `v0.4.0`：**需重跑 `uv run python build_docs.py` 重建 `dist/local/catalyst_docs.db`**，以启用新版递归块级/内联 HTML-to-Markdown 解析器（保留有序步骤 `<ol>`、`<kbd>`/`<code>`、GFM 表格及精准 `#N` 章节 TOC 切片）。核心库 `dist/catalyst.db` **无需重编**（重启/重载 MCP 进程即可生效）。
   - `v0.2.x` → `v0.3.x`：**需重跑 `uv run python build.py`** 重建 `dist/catalyst.db` 以补齐 `object_edges` 与成员描述列（`catalyst_docs.db` 会在首次查询时自动自愈生成 `doc_api_links`，无需重解包 `Bxxdoc`）。
 - **默认虚拟环境隔离**：全流程推荐通过 `uv sync` / `uv run` 在项目专属 `.venv/` 中运行；`build.py` 与 `build_docs.py` 若检测到运行在全局 Python 下会显式发出告警。
 - **零系统侵入**：读取本机 CATIA 路径或写入本机私有配置（`dist/local/paths.json`）前先打印读写清单；**绝不修改系统 `PATH`、Windows 注册表或 CATIA 安装目录**。
@@ -185,8 +185,8 @@ uv run python build_docs.py \
 - `CATALYST_DB_PATH`：覆写核心 `catalyst.db` 路径。
 - `CATALYST_DOCS_DB_PATH`：覆写或指向团队共享的 `catalyst_docs.db` 路径。
 - `CATALYST_7Z_PATH`：手动指定 `7z`/`7za` 可执行文件路径。
-- `CATALYST_OUTPUT_FORMAT`：设置 `get_catia_interface` 默认输出格式（默认 `json` 紧凑格式，或设为 `card` 启用极简 IDL 纯文本卡片）。
-- `CATALYST_PRETTY_JSON`：设为 `1` 时恢复 `indent=2` JSON 缩进输出，便于人工排查。
+- `CATALYST_OUTPUT_FORMAT`：设置全部 10 个 MCP 工具的默认输出格式（默认 `card` 人类友好 Markdown/IDL 卡片，`json` 多行缩进 JSON，或 `compact_json` 单行紧凑 JSON）。
+- `CATALYST_PRETTY_JSON`：旧版兼容开关（设为 `1` 时将 `compact_json` 升级为多行 `json`）。
 
 ---
 
@@ -194,16 +194,16 @@ uv run python build_docs.py \
 
 | 分类 | Tool | 职责 |
 | :--- | :--- | :--- |
-| **COM API** | `get_catia_interface` | 自适应接口查询（`detail`: `auto`/`summary`/`compact`/`full`；`output_format`: `json`/`card`）：支持精确/逗号/通配符（`*Fillet*`）过滤、基类样板折叠、`from_interface` 寻路直出终点构造器签名、自动内联 `referenced_enums`、实现约束 (`pitfall_warning`) 及官方文档/样板关联 |
-| **COM API** | `search_catia_api` | FTS5 BM25 检索接口/枚举/属性/方法（支持 `detail`: `full`/`compact`、`include_cross_links` 开关跨库关联、`include_catnls=True` 按需探测命令/快捷键） |
-| **COM API** | `get_catia_enum` | 枚举双向查询（按名称、数值索引或成员名反查） |
-| **COM API** | `get_catia_usecases` | 双轨查询官方 VBScript 示例与社区 Python `win32com` 实例 |
-| **COM API** | `search_catia_recipes` | 按自然语言意图 BM25 检索工业实战避坑 Recipe |
+| **COM API** | `get_catia_interface` | 自适应接口查询（`detail`: `auto`/`summary`/`compact`/`full`；`output_format`: `card`/`json`/`compact_json`）：概览目录折叠代码 + 单成员（`member_name`）100% 无损细则、暴露 `omitted_enums` 与 `Docs(Shown/Total)` 真实比例、寻路与约束提示 |
+| **COM API** | `search_catia_api` | FTS5 BM25 检索接口/枚举/属性/方法（支持 `detail`: `full`/`compact`、真实 `total_available`/`has_more`、`include_cross_links`、`include_catnls`） |
+| **COM API** | `get_catia_enum` | 枚举双向查询（按名称、数值或成员名反查；支持 `detail`: `auto`/`full` 放开全量说明） |
+| **COM API** | `get_catia_usecases` | 双轨查询官方 VBScript 示例与社区 Python `win32com` 实例（支持 `detail`: `auto`/`toc`/`full` 与 `index="N"` 单条抽取） |
+| **COM API** | `search_catia_recipes` | 按自然语言意图 BM25 检索工业实战避坑 Recipe（支持 `detail`: `auto`/`toc`/`full` 与 `index="N"` 单条抽取） |
 | **COM API** | `get_catia_search_syntax` | 查询 `Selection.Search` 精确工作台前缀与语法 |
-| **离线文档** | `search_catia_docs` | BM25 检索 User's Guide、`Tools > Options` 与 Automation 技术文章（支持 `category`/`module`/`solution` 与 `include_snippet=False` 极简目录模式） |
-| **离线文档** | `get_catia_doc_page` | 读取清洗后的页面正文、按章节切片、官方警告、`linked_docs`、`linked_files` 与解析后的截图 `abs_path` |
-| **配置与命令** | `search_catia_settings` | 分域检索 `*.CATNls` 与 `*.CATRsc`（`scope`: `all`/`options`/`headers`/`accelerators`），覆盖配置项、GUI Command Header ID（`OpenInNewWnd`）及快捷键（`Ctrl+N`），支持 `include_related_docs` 开关 |
-| **官方样板** | `search_catia_samples` | 检索官方纯文本样板与二进制 CAD 样板（支持 `source`: `all`/`doc_samples`/`startup` 精准过滤），返回相对路径与运行时 `abs_path` |
+| **离线文档** | `search_catia_docs` | BM25 检索 User's Guide、`Tools > Options` 与 Automation 技术文章（返回真实 `total_available`/`has_more` 与 `include_snippet=False` 目录模式） |
+| **离线文档** | `get_catia_doc_page` | 长页默认输出提炼 TOC 目录（`view`: `auto`/`toc`/`full`/`warnings`/`assets`），支持 `section="#N"` 或标题 100% 无损切片与同名冲突消歧 |
+| **配置与命令** | `search_catia_settings` | 分域检索 `*.CATNls` 与 `*.CATRsc`（`scope`: `all`/`options`/`headers`/`accelerators`），返回真实 `total_nls_available`/`has_more` 与 `include_related_docs` |
+| **官方样板** | `search_catia_samples` | 检索官方纯文本与二进制 CAD 样板（预览含 `total_lines`/`total_chars`），支持 `sample_id` + `start_line`/`end_line` 定向 100% 抽取 |
 
 ---
 

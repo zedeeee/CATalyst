@@ -18,7 +18,7 @@ import src.mcp.server as mcp_server
 
 
 def test_mcp_get_interface_standard():
-    res_str = mcp_server.get_catia_interface(name="Pad")
+    res_str = mcp_server.get_catia_interface(name="Pad", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "Pad"
@@ -27,20 +27,20 @@ def test_mcp_get_interface_standard():
 
 def test_mcp_get_interface_alias():
     # Test alias interface_name
-    res_str = mcp_server.get_catia_interface(interface_name="Pad")
+    res_str = mcp_server.get_catia_interface(interface_name="Pad", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "Pad"
 
     # Test alias interface
-    res_str2 = mcp_server.get_catia_interface(interface="Pad")
+    res_str2 = mcp_server.get_catia_interface(interface="Pad", output_format="json")
     data2 = json.loads(res_str2)
     assert not data2.get("isError")
     assert data2["name"] == "Pad"
 
 
 def test_mcp_get_interface_member_filter():
-    res_str = mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection")
+    res_str = mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "Pad"
@@ -50,7 +50,7 @@ def test_mcp_get_interface_member_filter():
 
 
 def test_mcp_get_usecases():
-    res_str = mcp_server.get_catia_usecases(interface="VisPropertySet", member="GetRealColor")
+    res_str = mcp_server.get_catia_usecases(interface="VisPropertySet", member="GetRealColor", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["interface"] == "VisPropertySet"
@@ -58,12 +58,12 @@ def test_mcp_get_usecases():
 
 
 def test_mcp_get_search_syntax():
-    res_str = mcp_server.get_catia_search_syntax(workbench="PartDesign")
+    res_str = mcp_server.get_catia_search_syntax(workbench="PartDesign", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["prefix"] == "CATPrtSearch"
 
-    res_str2 = mcp_server.get_catia_search_syntax(query_type="Hole")
+    res_str2 = mcp_server.get_catia_search_syntax(query_type="Hole", output_format="json")
     data2 = json.loads(res_str2)
     assert not data2.get("isError")
     assert "matched_types" in data2
@@ -71,21 +71,21 @@ def test_mcp_get_search_syntax():
 
 
 def test_mcp_get_interface_not_found():
-    res_str = mcp_server.get_catia_interface(name="NonExistentInterface999")
+    res_str = mcp_server.get_catia_interface(name="NonExistentInterface999", output_format="json")
     data = json.loads(res_str)
     assert data.get("isError") is True
     assert "not found" in data.get("error", "").lower()
 
 
 def test_mcp_get_interface_missing_args():
-    res_str = mcp_server.get_catia_interface()
+    res_str = mcp_server.get_catia_interface(output_format="json")
     data = json.loads(res_str)
     assert data.get("isError") is True
     assert "Missing interface name" in data.get("error", "")
 
 
 def test_mcp_get_enum_standard():
-    res_str = mcp_server.get_catia_enum(name="CatHoleType")
+    res_str = mcp_server.get_catia_enum(name="CatHoleType", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "CatHoleType"
@@ -93,7 +93,7 @@ def test_mcp_get_enum_standard():
 
 
 def test_mcp_get_enum_alias_and_reverse_value():
-    res_str = mcp_server.get_catia_enum(enum_name="CatProductSource", value=1)
+    res_str = mcp_server.get_catia_enum(enum_name="CatProductSource", value=1, output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "CatProductSource"
@@ -102,7 +102,7 @@ def test_mcp_get_enum_alias_and_reverse_value():
 
 
 def test_mcp_get_enum_reverse_member():
-    res_str = mcp_server.get_catia_enum(member_name="catProductMade")
+    res_str = mcp_server.get_catia_enum(member_name="catProductMade", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["name"] == "CatProductSource"
@@ -110,25 +110,25 @@ def test_mcp_get_enum_reverse_member():
 
 
 def test_mcp_get_enum_missing_args():
-    res_str = mcp_server.get_catia_enum()
+    res_str = mcp_server.get_catia_enum(output_format="json")
     data = json.loads(res_str)
     assert data.get("isError") is True
 
 
 def test_mcp_search_api_standard_and_alias():
-    res_str = mcp_server.search_catia_api(query="Pad")
+    res_str = mcp_server.search_catia_api(query="Pad", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["total_matches"] > 0
 
-    res_str_alias = mcp_server.search_catia_api(keyword="Pad")
+    res_str_alias = mcp_server.search_catia_api(keyword="Pad", output_format="json")
     data_alias = json.loads(res_str_alias)
     assert not data_alias.get("isError")
     assert data_alias["total_matches"] > 0
 
 
 def test_mcp_search_api_reverse_hosts():
-    res_str = mcp_server.search_catia_api(keyword="PartNumber", item_type="property")
+    res_str = mcp_server.search_catia_api(keyword="PartNumber", item_type="property", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert "host_interfaces_summary" in data
@@ -136,7 +136,7 @@ def test_mcp_search_api_reverse_hosts():
 
 
 def test_mcp_search_api_missing_args():
-    res_str = mcp_server.search_catia_api()
+    res_str = mcp_server.search_catia_api(output_format="json")
     data = json.loads(res_str)
     assert data.get("isError") is True
 
@@ -147,11 +147,11 @@ def test_mcp_concurrent_multithread_requests():
     def call_tool(args):
         tool_name, param = args
         if tool_name == "interface":
-            return mcp_server.get_catia_interface(interface_name=param)
+            return mcp_server.get_catia_interface(interface_name=param, output_format="compact_json")
         elif tool_name == "enum":
-            return mcp_server.get_catia_enum(enum_name=param)
+            return mcp_server.get_catia_enum(enum_name=param, output_format="compact_json")
         elif tool_name == "search":
-            return mcp_server.search_catia_api(keyword=param)
+            return mcp_server.search_catia_api(keyword=param, output_format="compact_json")
 
     tasks = [
         ("interface", "Pad"),
@@ -172,7 +172,7 @@ def test_mcp_concurrent_multithread_requests():
 
 
 def test_mcp_search_catia_recipes():
-    res_str = mcp_server.search_catia_recipes(query="export step")
+    res_str = mcp_server.search_catia_recipes(query="export step", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["total_matches"] > 0
@@ -182,7 +182,7 @@ def test_mcp_search_catia_recipes():
 
 
 def test_mcp_get_usecases_community():
-    res_str = mcp_server.get_catia_usecases(interface="Product", source="community")
+    res_str = mcp_server.get_catia_usecases(interface="Product", source="community", output_format="json")
     data = json.loads(res_str)
     assert not data.get("isError")
     assert data["total_examples"] > 0

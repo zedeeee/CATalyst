@@ -147,25 +147,25 @@ def test_portable_relative_db_relocation_and_linked_assets(tmp_path: Path, monke
     assert Path(linked_rel_paths["cceug_C2/samples/FHC_M03-05.CATPart"]["abs_path"]).exists()
 
     # Search binary CAD sample by filename + dynamically resolved abs_path
-    bin_smp = json.loads(mcp_server.search_catia_samples(query="FHC_M03", ext=".catpart"))
+    bin_smp = json.loads(mcp_server.search_catia_samples(query="FHC_M03", ext=".catpart", output_format="json"))
     assert bin_smp["total_matches"] == 1
     assert bin_smp["results"][0]["is_binary"] is True
     assert bin_smp["results"][0]["rel_path"] == "cceug_C2/samples/FHC_M03-05.CATPart"
     assert Path(bin_smp["results"][0]["abs_path"]).exists()
 
     # Text-only filter excludes binary CAD samples
-    txt_only = json.loads(mcp_server.search_catia_samples(query="FHC_M03", include_binary=False))
+    txt_only = json.loads(mcp_server.search_catia_samples(query="FHC_M03", include_binary=False, output_format="json"))
     assert txt_only["total_matches"] == 0
 
     # Settings cross-search works seamlessly
-    mcp_set = json.loads(mcp_server.search_catia_settings(query="dynamic resolution"))
+    mcp_set = json.loads(mcp_server.search_catia_settings(query="dynamic resolution", output_format="json"))
     assert not mcp_set.get("isError") and mcp_set["total_nls_matches"] >= 1
     assert any(d["doc_id"] == "bascuctg_C2/bascuctg0000.htm" for d in mcp_set["related_option_docs"])
 
     # Graceful error when docs DB is missing
     monkeypatch.setattr(mcp_server, "_docs_db_instance", None)
     monkeypatch.setattr(mcp_server, "resolve_docs_db_path", lambda: None)
-    missing_res = json.loads(mcp_server.search_catia_docs(query="Catalog"))
+    missing_res = json.loads(mcp_server.search_catia_docs(query="Catalog", output_format="json"))
     assert missing_res.get("isError") is True
 
 
@@ -250,3 +250,147 @@ def test_byod_chm_discovery_and_synthetic_ci_db(tmp_path: Path, monkeypatch):
     assert pad is not None and "Prism" in pad["inheritance_chain"]
     assert db.get_enum("CatProductSource", value=1)["matched_value"]["name"] == "catProductMade"
     assert len(db.search_recipes("CreateCatalogFromcsv")) > 0
+
+
+def test_docs_parser_structured_markdown_tables_and_lists(tmp_path: Path):
+    from src.parser.docs_parser import parse_doc_html_task
+
+    html_file = tmp_path / "sample_task.htm"
+    html_file.write_text(
+        """<html><head><title>Sample Task</title></head><body>
+        <h1>Sample Task</h1>
+        <table border="0">
+          <tr>
+            <td><img src="../icons_C2/common/atarget.gif"></td>
+            <td>This task shows how to configure options:
+              <ul><li>option A</li><li>option B</li></ul>
+            </td>
+          </tr>
+          <tr>
+            <td><img src="../icons_C2/common/ascenari.gif"></td>
+            <td>
+              <ol class="task">
+                <li><p class="task">Click <kbd>Line</kbd> .</p>
+                    <table><tr><td>The <b>Line Definition</b> dialog box appears.</td></tr></table>
+                </li>
+                <li><p class="task">Check <kbd>Mirrored extent</kbd>.</p>
+                    <table>
+                      <tr><td><img src="../icons_C2/common/awarning.gif"></td>
+                          <td>Points must already
+                          exist on support.</td></tr>
+                    </table>
+                </li>
+              </ol>
+            </td>
+          </tr>
+        </table>
+        <h2>Parameters</h2>
+        <table border="1">
+          <tr><th>Name</th><th>Type</th></tr>
+          <tr><td>Height</td><td>Double</td></tr>
+          <tr><td>Direction</td><td>Variant</td></tr>
+        </table>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    parsed = parse_doc_html_task((str(html_file), "mod_C2/sample_task.htm", "mod_C2", "Design", "mod_C2", "user_guide", {}))
+    assert parsed is not None
+    body = parsed["body_text"]
+
+    # Ordered list preserves numbering, inline <kbd>/<b>, and does NOT duplicate nested table text
+    assert "1. Click `Line`." in body
+    assert body.count("Line Definition") == 1
+    assert "**Line Definition**" in body
+    assert "2. Check `Mirrored extent`." in body
+
+    # Nested awarning.gif only applies to step 2's callout, not step 1
+    assert not body.split("1. Click")[1].lstrip().startswith("> **Warning:**")
+    assert "> **Warning:** Points must already exist on support." in body
+
+    # Data table renders as GFM table; soft newline in warning is normalized
+    assert "| Name | Type |" in body
+    assert "| :--- | :--- |" in body
+    assert "| Height | Double |" in body
+    assert "Points must already exist on support." in parsed["warnings"]
+
+
+def test_doc_toc_ambiguous_sections_and_sample_drilldown():
+    from src.engine.docs_db import _extract_sections_toc, _slice_doc_section
+    from src.engine.formatter import format_doc_page_card, format_search_samples_card
+
+    body = (
+        "# Main Guide\n\nIntro paragraph explaining the guide.\n\n"
+        "## Overview\n\nDetails here.\n\n"
+        "### Note\n\nFirst note content.\n\n"
+        "```python\n# not a markdown heading\nx = 1\n```\n\n"
+        "## Advanced\n\nMore details.\n\n"
+        "### Note\n\nSecond note content.\n"
+    )
+    toc = _extract_sections_toc(body)
+    assert [s["title"] for s in toc] == ["Main Guide", "Overview", "Note", "Advanced", "Note"]
+    assert all("not a markdown heading" not in s["title"] for s in toc)
+
+    sliced_amb, matched_amb, amb_list, _ = _slice_doc_section(body, toc, "Note")
+    assert matched_amb is True
+    assert "First note content." in sliced_amb
+    assert len(amb_list) == 2
+    assert [a["index"] for a in amb_list] == [3, 5]
+
+    sliced_exact, matched_exact, amb_exact, sel = _slice_doc_section(body, toc, "#5")
+    assert matched_exact is True
+    assert amb_exact == []
+    assert sel["index"] == 5
+    assert "Second note content." in sliced_exact
+
+    toc_card = format_doc_page_card({
+        "doc_id": "mod/guide.htm",
+        "title": "Main Guide",
+        "catia_release": "B27",
+        "view_mode": "toc",
+        "body_chars": 4200,
+        "body_lines": 90,
+        "lead_summary": "Intro paragraph explaining the guide.",
+        "sections_toc": toc,
+        "warnings": "Warn A.\nWarn B.\nWarn C.",
+        "images_count": 5,
+        "linked_docs_count": 1,
+        "linked_files_count": 2,
+    })
+    assert "## Contents" in toc_card
+    assert "1. Main Guide" in toc_card
+    assert 'Warnings: 3 items -> pass `view="warnings"`' in toc_card
+    assert 'Assets: Images(5), Linked Docs(1), Linked Files(2) -> pass `view="assets"`' in toc_card
+
+    amb_card = format_doc_page_card({
+        "doc_id": "mod/guide.htm",
+        "title": "Main Guide",
+        "view_mode": "section",
+        "section_filter": "Note",
+        "section_matched": True,
+        "selected_section": amb_list[0],
+        "section_ambiguous_matches": amb_list,
+        "body_text": sliced_amb,
+    })
+    assert "Ambiguous section match (2):" in amb_card
+    assert "#5 Note" in amb_card
+
+    smp_card = format_search_samples_card({
+        "catia_release": "B27",
+        "query": "demo",
+        "total_matches": 2,
+        "total_available": 9,
+        "results": [{
+            "source": "doc_samples",
+            "rel_path": "mod/demo.CATScript",
+            "ext": ".catscript",
+            "size_bytes": 500,
+            "is_binary": False,
+            "total_lines": 25,
+            "total_chars": 500,
+            "preview": "Sub CATMain()\nEnd Sub",
+        }],
+    })
+    assert "2/9 (has more" in smp_card
+    assert "25 lines / 500 chars" in smp_card
+    assert 'sample_id="<rel_path>"' in smp_card
