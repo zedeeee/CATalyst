@@ -250,3 +250,66 @@ def test_byod_chm_discovery_and_synthetic_ci_db(tmp_path: Path, monkeypatch):
     assert pad is not None and "Prism" in pad["inheritance_chain"]
     assert db.get_enum("CatProductSource", value=1)["matched_value"]["name"] == "catProductMade"
     assert len(db.search_recipes("CreateCatalogFromcsv")) > 0
+
+
+def test_docs_parser_structured_markdown_tables_and_lists(tmp_path: Path):
+    from src.parser.docs_parser import parse_doc_html_task
+
+    html_file = tmp_path / "sample_task.htm"
+    html_file.write_text(
+        """<html><head><title>Sample Task</title></head><body>
+        <h1>Sample Task</h1>
+        <table border="0">
+          <tr>
+            <td><img src="../icons_C2/common/atarget.gif"></td>
+            <td>This task shows how to configure options:
+              <ul><li>option A</li><li>option B</li></ul>
+            </td>
+          </tr>
+          <tr>
+            <td><img src="../icons_C2/common/ascenari.gif"></td>
+            <td>
+              <ol class="task">
+                <li><p class="task">Click <kbd>Line</kbd> .</p>
+                    <table><tr><td>The <b>Line Definition</b> dialog box appears.</td></tr></table>
+                </li>
+                <li><p class="task">Check <kbd>Mirrored extent</kbd>.</p>
+                    <table>
+                      <tr><td><img src="../icons_C2/common/awarning.gif"></td>
+                          <td>Points must already
+                          exist on support.</td></tr>
+                    </table>
+                </li>
+              </ol>
+            </td>
+          </tr>
+        </table>
+        <h2>Parameters</h2>
+        <table border="1">
+          <tr><th>Name</th><th>Type</th></tr>
+          <tr><td>Height</td><td>Double</td></tr>
+          <tr><td>Direction</td><td>Variant</td></tr>
+        </table>
+        </body></html>""",
+        encoding="utf-8",
+    )
+
+    parsed = parse_doc_html_task((str(html_file), "mod_C2/sample_task.htm", "mod_C2", "Design", "mod_C2", "user_guide", {}))
+    assert parsed is not None
+    body = parsed["body_text"]
+
+    # Ordered list preserves numbering, inline <kbd>/<b>, and does NOT duplicate nested table text
+    assert "1. Click `Line`." in body
+    assert body.count("Line Definition") == 1
+    assert "**Line Definition**" in body
+    assert "2. Check `Mirrored extent`." in body
+
+    # Nested awarning.gif only applies to step 2's callout, not step 1
+    assert not body.split("1. Click")[1].lstrip().startswith("> **Warning:**")
+    assert "> **Warning:** Points must already exist on support." in body
+
+    # Data table renders as GFM table; soft newline in warning is normalized
+    assert "| Name | Type |" in body
+    assert "| :--- | :--- |" in body
+    assert "| Height | Double |" in body
+    assert "Points must already exist on support." in parsed["warnings"]

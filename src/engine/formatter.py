@@ -314,13 +314,62 @@ def _append_code_entries(lines: List[str], entries: List[Dict[str, Any]]) -> Non
             lines.append("```")
 
 
+def _append_compact_list(
+    lines: List[str],
+    label: str,
+    items: List[str],
+    *,
+    inline_threshold: int = 3,
+    sep: str = ", ",
+) -> None:
+    cleaned = [i for i in items if i]
+    if not cleaned:
+        return
+    if len(cleaned) <= inline_threshold:
+        lines.append(f"{label} ({len(cleaned)}): " + sep.join(cleaned))
+    else:
+        lines.append(f"{label} ({len(cleaned)}):")
+        for item in cleaned:
+            lines.append(f"  - {item}")
+
+
+def _normalize_warning_lines(warnings_raw: str) -> List[str]:
+    """Merge soft-wrapped lines from legacy DB builds into clean sentence-level warning items."""
+    merged: List[str] = []
+    for raw_ln in warnings_raw.splitlines():
+        s = re.sub(r"\s+", " ", raw_ln).strip()
+        if not s:
+            continue
+        if merged and not re.search(r"[.!?:;)]$", merged[-1]) and not s.startswith(("-", "*", "•")):
+            merged[-1] = f"{merged[-1]} {s}"
+        else:
+            merged.append(s.lstrip("-• ").strip() if s.startswith(("-", "•")) else s)
+    return merged
+
+
+def _strip_duplicate_leading_h1(body: str, title: str) -> str:
+    if not body or not title:
+        return body
+    body_lines = body.splitlines()
+    first = body_lines[0].strip()
+    m = re.match(r"^#\s+(.+)$", first)
+    if m:
+        h1_norm = re.sub(r"\s+", " ", m.group(1)).strip().lower()
+        title_norm = re.sub(r"\s+", " ", title).strip().lower()
+        if h1_norm == title_norm:
+            rest = "\n".join(body_lines[1:]).lstrip("\n")
+            return rest
+    return body
+
+
 def format_doc_page_card(data: Dict[str, Any]) -> str:
     """Render get_catia_doc_page payload as readable multi-line Markdown without escaped newlines or repeated path roots."""
     err = _card_error_or_none(data)
     if err:
         return err
 
-    lines: List[str] = [f"# {data.get('title') or data.get('doc_id', '')}"]
+    title = data.get("title") or data.get("doc_id", "")
+    lines: List[str] = [f"# {title}"]
     _append_kv_bar(
         lines,
         [
@@ -340,7 +389,8 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
     if data.get("path_unreachable_hint"):
         lines.append(f"> Warning: {data['path_unreachable_hint']}")
     if data.get("headings"):
-        lines.append(f"Headings: {data['headings']}")
+        heading_items = [h.strip() for h in str(data["headings"]).split("|") if h.strip()]
+        _append_compact_list(lines, "Headings", heading_items, inline_threshold=4, sep=" | ")
     if data.get("options_anchors"):
         lines.append(f"Options: {data['options_anchors']}")
     if data.get("section_filter"):
@@ -348,22 +398,24 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
 
     warnings = (data.get("warnings") or "").strip()
     if warnings:
-        lines.append("\n> Warnings:")
-        for wln in warnings.splitlines():
-            cleaned = wln.strip()
-            if cleaned:
-                lines.append(f"> {cleaned}")
+        warn_items = _normalize_warning_lines(warnings)
+        if warn_items:
+            lines.append("\n> **Warnings:**")
+            for w in warn_items:
+                lines.append(f"> - {w}")
 
-    body = (data.get("body_text") or "").strip()
+    body = _strip_duplicate_leading_h1((data.get("body_text") or "").strip(), title)
     if body:
-        lines.append("")
+        lines.append("\n---\n")
         lines.append(body)
 
     linked_docs = data.get("linked_docs") or []
-    if linked_docs:
-        lines.append("\nLinked Docs: " + ", ".join(linked_docs))
-
     linked_files = data.get("linked_files") or []
+    images = data.get("images") or []
+    if linked_docs or linked_files or images:
+        lines.append("")
+    if linked_docs:
+        _append_compact_list(lines, "Linked Docs", linked_docs, inline_threshold=3)
     if linked_files:
         file_items = []
         for lf in linked_files:
@@ -371,12 +423,10 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
             ext = lf.get("ext") or ""
             meta_s = ", ".join(p for p in (ext, tag) if p)
             file_items.append(f"{lf.get('rel_path', '')} ({meta_s})")
-        lines.append("Linked Files: " + ", ".join(file_items))
-
-    images = data.get("images") or []
+        _append_compact_list(lines, "Linked Files", file_items, inline_threshold=3)
     if images:
         rel_imgs = [img.get("rel_path") or img.get("abs_path") or img.get("url") or "" for img in images]
-        lines.append(f"Images ({len(images)}): " + ", ".join(p for p in rel_imgs if p))
+        _append_compact_list(lines, "Images", rel_imgs, inline_threshold=3)
 
     return "\n".join(lines)
 

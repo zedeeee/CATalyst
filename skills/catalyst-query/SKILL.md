@@ -14,7 +14,7 @@ Query CATalyst as ground truth before writing any CATIA V5 macro, Python `win32c
 
 1. **COM API & Object Path**:
    - Unknown symbol -> `search_catia_api` (supports CN/EN CAD terms).
-   - Inspect/instantiate interface -> `get_catia_interface(name, from_interface="Application", output_format="card")` for shortest path, terminal constructor signature, caveats, and inline enums.
+   - Inspect/instantiate interface -> `get_catia_interface(name, from_interface="Application")` (defaults to compact `card` format) for shortest path, terminal constructor signature, caveats, and inline enums.
    - Big factories (`ShapeFactory`, `HybridShapeFactory`) -> filter via wildcard `member_name="*Fillet*"`.
 2. **Non-COM / GUI / Config / Samples**:
    - `CATIA.StartCommand` IDs or shortcuts -> `search_catia_settings(scope="headers"|"accelerators")`.

@@ -195,7 +195,8 @@ def test_configurable_output_format_modes_and_env_override(monkeypatch):
         "title": "Creating Lines",
         "module": "cfyug_C2",
         "category": "user_guide",
-        "warnings": "Line 1 warning\nLine 2 warning",
+        "warnings": "Line 1 wrapped\nsentence.\nLine 2 warning.",
+        "headings": "Sec 1 | Sec 2 | Sec 3 | Sec 4 | Sec 5",
         "body_text": "# Creating Lines\n\n- point-point\n- point-direction",
         "images": [
             {"rel_path": "cfyug_C2/images/a.gif", "abs_path": r"C:\B27doc\English\online\cfyug_C2\images\a.gif"},
@@ -205,7 +206,10 @@ def test_configurable_output_format_modes_and_env_override(monkeypatch):
     doc_card = format_doc_page_card(doc_payload)
     assert doc_card.startswith("# Creating Lines")
     assert "DocRoot (local): C:\\B27doc\\English\\online" in doc_card
-    assert "> Line 1 warning" in doc_card
+    assert "> - Line 1 wrapped sentence." in doc_card
+    assert "> - Line 2 warning." in doc_card
+    assert doc_card.count("# Creating Lines") == 1
+    assert "Headings (5):\n  - Sec 1" in doc_card
     assert "- point-point\n- point-direction" in doc_card
     assert "Images (2): cfyug_C2/images/a.gif, cfyug_C2/images/b.gif" in doc_card
     assert doc_card.count("C:\\B27doc\\English\\online") == 1

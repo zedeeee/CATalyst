@@ -4,8 +4,10 @@ Load this file only when optimizing large queries or handling tricky CATIA COM e
 
 ## Token-Saving Parameters
 
+- **All 10 MCP Tools (`output_format`)**:
+  - Default is `card` (readable, token-efficient Markdown/IDL text cards without escaped `\n` or repeated path roots).
+  - Pass `output_format="json"` (multiline indented) or `output_format="compact_json"` (single-line) only when strict programmatic JSON parsing is needed, or override globally via `CATALYST_OUTPUT_FORMAT`.
 - **`get_catia_interface`**:
-  - `output_format="card"` (or env `CATALYST_OUTPUT_FORMAT=card`): compact IDL text card (~80–90% smaller than JSON).
   - `detail="auto"` (default): compact overview folding `AnyObject` boilerplate (`Application`, `Name`, `Parent`, `GetItem`) into `omitted_base_members`; automatically switches to `full` when `member_name` is provided. Use `detail="summary"` for huge interfaces.
   - `member_name`: accepts exact name, comma list (`"FirstLimit,GetDirection"`), or `*`/`?` wildcards (`"*Fillet*"`).
   - `include_usecases=False`: skip code snippets when only signatures are needed.
