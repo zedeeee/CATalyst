@@ -74,7 +74,7 @@ def test_object_graph_avoids_parent_cycle_and_unreachable_island(tmp_path):
 
 
 def test_mcp_get_catia_interface_with_from_interface():
-    raw = get_catia_interface(name="Material", from_interface="Application")
+    raw = get_catia_interface(name="Material", from_interface="Application", output_format="json")
     data = json.loads(raw)
     assert not data.get("isError")
     assert "navigation_path" in data

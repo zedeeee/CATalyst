@@ -19,7 +19,19 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.engine.db import CatalystDB
 from src.engine.docs_db import CatalystDocsDB, resolve_docs_db_path
-from src.engine.formatter import dump_compact_json, format_interface_card
+from src.engine.formatter import (
+    format_doc_page_card,
+    format_enum_card,
+    format_interface_card,
+    format_mcp_output,
+    format_recipes_card,
+    format_search_api_card,
+    format_search_docs_card,
+    format_search_samples_card,
+    format_search_settings_card,
+    format_search_syntax_card,
+    format_usecases_card,
+)
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -44,19 +56,20 @@ _db_instance: Optional[CatalystDB] = None
 _docs_db_instance: Optional[CatalystDocsDB] = None
 
 
-def _core_db_missing_error() -> str:
-    return json.dumps(
-        {
-            "isError": True,
-            "error": (
-                "Core API database (dist/catalyst.db) is not initialized yet. "
-                "Initialize it locally inside the isolated project virtual environment:\n"
-                "  - One-click (Windows): .\\install.ps1\n"
-                "  - One-click (macOS/Linux): ./install.sh\n"
-                "  - Or manual: uv sync && uv run python build.py"
-            ),
-        },
-        ensure_ascii=False,
+def _tool_error(message: str, output_format: str = "") -> str:
+    return format_mcp_output({"isError": True, "error": message}, output_format=output_format)
+
+
+def _core_db_missing_error(output_format: str = "") -> str:
+    return _tool_error(
+        (
+            "Core API database (dist/catalyst.db) is not initialized yet. "
+            "Initialize it locally inside the isolated project virtual environment:\n"
+            "  - One-click (Windows): .\\install.ps1\n"
+            "  - One-click (macOS/Linux): ./install.sh\n"
+            "  - Or manual: uv sync && uv run python build.py"
+        ),
+        output_format=output_format,
     )
 
 
@@ -109,7 +122,7 @@ def get_catia_interface(
     Retrieve documentation for a CATIA V5 COM Interface with adaptive token efficiency.
     Supports exact, comma-separated, and wildcard ('*Fillet*') member filtering,
     COM object graph navigation path with terminal constructor signature, inline enum
-    expansion, and optional ultra-dense IDL signature card formatting.
+    expansion, and configurable output formatting.
     
     Args:
         name: Name of the interface (e.g., 'Pad', 'Prism', 'PartDocument', 'VisPropertySet')
@@ -122,23 +135,19 @@ def get_catia_interface(
         max_usecases: Maximum usecases to return in overview mode (default: 3)
         detail: Granularity: 'auto' (compact overview / full when member_name set), 'summary', 'compact', or 'full'
         include_base_members: Include AnyObject/CATBaseDispatch boilerplate (Application, Name, Parent, GetItem) in overview (default False)
-        output_format: 'json' (compact JSON, default) or 'card' (ultra-dense IDL text card, ~85% smaller)
+        output_format: Output format: 'card' (Markdown/IDL card, default), 'json' (multiline indented), or 'compact_json' (single-line)
     """
     try:
         target_name = (name or interface_name or interface).strip()
         target_member = (member_name or member).strip()
         start_iface = (from_interface or "").strip()
-        eff_format = (output_format or os.environ.get("CATALYST_OUTPUT_FORMAT") or "json").strip().lower()
 
         if not target_name:
-            return json.dumps({
-                "isError": True,
-                "error": "Missing interface name. Please provide 'name' or 'interface_name'."
-            }, ensure_ascii=False)
+            return _tool_error("Missing interface name. Please provide 'name' or 'interface_name'.", output_format)
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         res = db.get_interface(
             target_name,
@@ -150,10 +159,7 @@ def get_catia_interface(
             inline_enums=True,
         )
         if not res:
-            return json.dumps({
-                "isError": True,
-                "error": f"Interface '{target_name}' not found in CATIA V5 documentation."
-            }, ensure_ascii=False)
+            return _tool_error(f"Interface '{target_name}' not found in CATIA V5 documentation.", output_format)
 
         if start_iface and isinstance(res, dict) and "name" in res:
             is_compact_nav = (detail != "full") and (not target_member)
@@ -177,15 +183,10 @@ def get_catia_interface(
             except Exception as le:
                 logger.debug(f"Failed to enrich interface with docs linkages: {le}")
 
-        if eff_format == "card":
-            return format_interface_card(res)
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_interface_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_interface: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in get_catia_interface: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in get_catia_interface: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -197,7 +198,8 @@ def get_catia_usecases(
     member_name: str = "",
     source: str = "all",
     query: str = "",
-    limit: int = 5
+    limit: int = 5,
+    output_format: str = "",
 ) -> str:
     """
     Retrieve code examples and practical recipes for a CATIA V5 Interface, method, or scenario intent.
@@ -212,6 +214,7 @@ def get_catia_usecases(
         source: Filter by source: 'all' (default: official first, then community), 'official', or 'community'
         query: Optional intent or scenario keywords (e.g., 'export step', 'bounding box')
         limit: Max examples to return (default: 5)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         target_if = (interface or interface_name or name).strip()
@@ -221,7 +224,7 @@ def get_catia_usecases(
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         if not target_if and target_q:
             # If no interface name provided, search recipes across entire DB by intent query
@@ -235,34 +238,36 @@ def get_catia_usecases(
                 limit=limit
             )
         else:
-            return json.dumps({
-                "isError": True,
-                "error": "Missing parameters. Please provide 'interface' or scenario 'query'."
-            }, ensure_ascii=False)
+            return _tool_error("Missing parameters. Please provide 'interface' or scenario 'query'.", output_format)
 
         if not results:
             desc = f"{target_if}.{target_mbr}" if (target_if and target_mbr) else (target_if or target_q)
-            return dump_compact_json({
+            return format_mcp_output(
+                {
+                    "interface": target_if,
+                    "member": target_mbr,
+                    "source_filter": target_src,
+                    "total_examples": 0,
+                    "message": f"No code examples found for '{desc}'."
+                },
+                output_format=output_format,
+                card_renderer=format_usecases_card,
+            )
+
+        return format_mcp_output(
+            {
                 "interface": target_if,
                 "member": target_mbr,
                 "source_filter": target_src,
-                "total_examples": 0,
-                "message": f"No code examples found for '{desc}'."
-            })
-
-        return dump_compact_json({
-            "interface": target_if,
-            "member": target_mbr,
-            "source_filter": target_src,
-            "total_examples": len(results),
-            "usecases": results
-        })
+                "total_examples": len(results),
+                "usecases": results
+            },
+            output_format=output_format,
+            card_renderer=format_usecases_card,
+        )
     except Exception as e:
         logger.exception(f"Exception in get_catia_usecases: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in get_catia_usecases: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in get_catia_usecases: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -271,7 +276,8 @@ def search_catia_recipes(
     keyword: str = "",
     workbench: str = "",
     source: str = "all",
-    limit: int = 5
+    limit: int = 5,
+    output_format: str = "",
 ) -> str:
     """
     Search practical industrial recipes and implementation patterns across CATIA workbenches by natural language intent.
@@ -283,21 +289,22 @@ def search_catia_recipes(
         workbench: Optional workbench filter ('Assembly', 'PartDesign', 'Drafting', 'GenerativeShapeDesign')
         source: Filter by 'all', 'official', or 'community' (default: 'all')
         limit: Maximum recipes to return (default: 5)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         search_query = (query or keyword).strip()
         if not search_query:
-            return json.dumps({
-                "isError": True,
-                "error": "Missing query. Please provide scenario keywords (e.g., 'export step', 'bounding box')."
-            }, ensure_ascii=False)
+            return _tool_error(
+                "Missing query. Please provide scenario keywords (e.g., 'export step', 'bounding box').",
+                output_format,
+            )
 
         target_wb = workbench.strip() if workbench else None
         target_src = (source or "all").strip().lower()
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         results = db.search_recipes(
             query=search_query,
@@ -306,26 +313,28 @@ def search_catia_recipes(
             limit=limit
         )
 
-        return dump_compact_json({
-            "query": search_query,
-            "workbench_filter": target_wb,
-            "source_filter": target_src,
-            "total_matches": len(results),
-            "recipes": results
-        })
+        return format_mcp_output(
+            {
+                "query": search_query,
+                "workbench_filter": target_wb,
+                "source_filter": target_src,
+                "total_matches": len(results),
+                "recipes": results
+            },
+            output_format=output_format,
+            card_renderer=format_recipes_card,
+        )
     except Exception as e:
         logger.exception(f"Exception in search_catia_recipes: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in search_catia_recipes: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in search_catia_recipes: {str(e)}", output_format)
 
 
 @mcp.tool()
 def get_catia_search_syntax(
     workbench: str = "",
     query_type: str = "",
-    query: str = ""
+    query: str = "",
+    output_format: str = "",
 ) -> str:
     """
     Retrieve official CATIA Selection.Search query syntax grammar, workbench prefixes, and practical examples.
@@ -335,6 +344,7 @@ def get_catia_search_syntax(
         workbench: Optional workbench filter ('PartDesign', 'GenerativeShapeDesign', 'Drafting', 'Assembly', 'GenericTopology')
         query_type: Optional geometry/feature type filter (e.g., 'Pad', 'Hole', 'Point', 'DrwText', 'Face')
         query: Alias for query_type
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         target_wb = workbench.strip()
@@ -342,19 +352,16 @@ def get_catia_search_syntax(
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         res = db.get_search_syntax(
             workbench=target_wb if target_wb else None,
             query_type=target_qt if target_qt else None
         )
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_search_syntax_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_search_syntax: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in get_catia_search_syntax: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in get_catia_search_syntax: {str(e)}", output_format)
 
 
 
@@ -367,7 +374,8 @@ def search_catia_api(
     include_catnls: bool = False,
     include_cross_links: bool = True,
     detail: str = "full",
-    limit: int = 15
+    limit: int = 15,
+    output_format: str = "",
 ) -> str:
     """
     Fuzzy search the CATIA V5 API across interfaces, enums, properties, and methods.
@@ -382,20 +390,18 @@ def search_catia_api(
         include_cross_links: Include host_interfaces_summary, related_recipes, and related_docs (default True)
         detail: Result granularity: 'full' (default) or 'compact' (omits descriptions)
         limit: Max results to return
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         search_query = (query or keyword).strip()
         if not search_query:
-            return json.dumps({
-                "isError": True,
-                "error": "Missing search query. Please provide 'query' or 'keyword'."
-            }, ensure_ascii=False)
+            return _tool_error("Missing search query. Please provide 'query' or 'keyword'.", output_format)
 
         filter_type = (item_type if item_type != "all" else (type or "all")).strip()
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         results = db.search(search_query, item_type=filter_type, limit=limit, detail=detail)
         
@@ -456,13 +462,10 @@ def search_catia_api(
                     "for Tools>Options or batch protocols, try search_catia_docs or search_catia_samples."
                 )
 
-        return dump_compact_json(payload)
+        return format_mcp_output(payload, output_format=output_format, card_renderer=format_search_api_card)
     except Exception as e:
         logger.exception(f"Exception in search_catia_api: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in search_catia_api: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in search_catia_api: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -472,7 +475,8 @@ def get_catia_enum(
     enum: str = "",
     value: Optional[Union[int, str]] = None,
     member_name: str = "",
-    member: str = ""
+    member: str = "",
+    output_format: str = "",
 ) -> str:
     """
     Retrieve details and possible values for a CATIA V5 Enumeration.
@@ -485,49 +489,41 @@ def get_catia_enum(
         value: Numeric index/value to reverse-lookup (e.g., 0, 1)
         member_name: Exact enum member name to reverse-lookup (e.g., 'catProductMade')
         member: Alias for member_name
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         target_name = (name or enum_name or enum).strip()
         target_member = (member_name or member).strip()
 
         if not target_name and not target_member and value is None:
-            return json.dumps({
-                "isError": True,
-                "error": "Missing parameters. Please provide 'name', 'enum_name', 'member_name', or 'value'."
-            }, ensure_ascii=False)
+            return _tool_error(
+                "Missing parameters. Please provide 'name', 'enum_name', 'member_name', or 'value'.",
+                output_format,
+            )
 
         db = get_db()
         if not db:
-            return _core_db_missing_error()
+            return _core_db_missing_error(output_format)
 
         res = db.get_enum(name=target_name, value=value, member_name=target_member)
         if not res:
             query_desc = target_name or target_member or f"value={value}"
-            return json.dumps({
-                "isError": True,
-                "error": f"Enum '{query_desc}' not found."
-            }, ensure_ascii=False)
+            return _tool_error(f"Enum '{query_desc}' not found.", output_format)
 
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_enum_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_enum: {e}")
-        return json.dumps({
-            "isError": True,
-            "error": f"Internal Server Error in get_catia_enum: {str(e)}"
-        }, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in get_catia_enum: {str(e)}", output_format)
 
 
-def _docs_missing_error() -> str:
-    return json.dumps(
-        {
-            "isError": True,
-            "error": (
-                "Offline documentation DB (catalyst_docs.db) is not built on this machine. "
-                "Run `uv run python build_docs.py --doc-root <Bxxdoc/English/online> "
-                "--install-root <Bxx/win_b64>` or set CATALYST_DOCS_DB_PATH."
-            ),
-        },
-        ensure_ascii=False,
+def _docs_missing_error(output_format: str = "") -> str:
+    return _tool_error(
+        (
+            "Offline documentation DB (catalyst_docs.db) is not built on this machine. "
+            "Run `uv run python build_docs.py --doc-root <Bxxdoc/English/online> "
+            "--install-root <Bxx/win_b64>` or set CATALYST_DOCS_DB_PATH."
+        ),
+        output_format=output_format,
     )
 
 
@@ -540,6 +536,7 @@ def search_catia_docs(
     solution: str = "",
     include_snippet: bool = True,
     limit: int = 10,
+    output_format: str = "",
 ) -> str:
     """
     Search version-aligned offline CATIA V5 User's Guide, Tools>Options, and Automation technical articles.
@@ -553,14 +550,15 @@ def search_catia_docs(
         solution: Optional CATIA solution filter (e.g., 'Infrastructure', 'Mechanical Design')
         include_snippet: Include text snippet in each hit (default True; set False for ultra-compact doc_id index)
         limit: Max results to return (default 10, max 30)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         q = (query or keyword).strip()
         if not q:
-            return json.dumps({"isError": True, "error": "Missing query."}, ensure_ascii=False)
+            return _tool_error("Missing query.", output_format)
         docs_db = get_docs_db()
         if not docs_db:
-            return _docs_missing_error()
+            return _docs_missing_error(output_format)
         res = docs_db.search_docs(
             query=q,
             category=category,
@@ -569,10 +567,10 @@ def search_catia_docs(
             include_snippet=include_snippet,
             limit=limit,
         )
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_search_docs_card)
     except Exception as e:
         logger.exception(f"Exception in search_catia_docs: {e}")
-        return json.dumps({"isError": True, "error": f"Internal Server Error in search_catia_docs: {str(e)}"}, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in search_catia_docs: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -583,6 +581,7 @@ def get_catia_doc_page(
     max_chars: int = 12000,
     start_line: int = 0,
     end_line: int = 0,
+    output_format: str = "",
 ) -> str:
     """
     Retrieve the cleaned text, official warnings, options anchors, and embedded screenshot paths
@@ -595,14 +594,15 @@ def get_catia_doc_page(
         max_chars: Maximum characters of body_text to return (default 12000)
         start_line: Optional 1-based start line for slicing long script/source pages
         end_line: Optional 1-based end line for slicing long script/source pages
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         target = (doc_id or "").strip()
         if not target:
-            return json.dumps({"isError": True, "error": "Missing doc_id."}, ensure_ascii=False)
+            return _tool_error("Missing doc_id.", output_format)
         docs_db = get_docs_db()
         if not docs_db:
-            return _docs_missing_error()
+            return _docs_missing_error(output_format)
         res = docs_db.get_doc_page(
             doc_id=target,
             section=section,
@@ -612,11 +612,11 @@ def get_catia_doc_page(
             end_line=end_line,
         )
         if not res:
-            return json.dumps({"isError": True, "error": f"Documentation page '{target}' not found."}, ensure_ascii=False)
-        return dump_compact_json(res)
+            return _tool_error(f"Documentation page '{target}' not found.", output_format)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_doc_page_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_doc_page: {e}")
-        return json.dumps({"isError": True, "error": f"Internal Server Error in get_catia_doc_page: {str(e)}"}, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in get_catia_doc_page: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -627,6 +627,7 @@ def search_catia_settings(
     scope: str = "all",
     include_related_docs: Optional[bool] = None,
     limit: int = 15,
+    output_format: str = "",
 ) -> str:
     """
     Search CATIA V5 msgcatalog (*.CATNls / *.CATRsc) across scoped targets:
@@ -642,13 +643,14 @@ def search_catia_settings(
         scope: Scoped filter: 'all', 'options', 'headers', or 'accelerators'
         include_related_docs: Override whether to attach related_option_docs & xml_roundtrip_hint (default: True for options/all, False for headers/accelerators)
         limit: Max entries to return (default 15, max 50)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         if not (query or "").strip() and not (nls_file or "").strip():
-            return json.dumps({"isError": True, "error": "Provide 'query' or 'nls_file'."}, ensure_ascii=False)
+            return _tool_error("Provide 'query' or 'nls_file'.", output_format)
         docs_db = get_docs_db()
         if not docs_db:
-            return _docs_missing_error()
+            return _docs_missing_error(output_format)
         res = docs_db.search_settings(
             query=query,
             nls_file=nls_file,
@@ -657,10 +659,10 @@ def search_catia_settings(
             include_related_docs=include_related_docs,
             limit=limit,
         )
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_search_settings_card)
     except Exception as e:
         logger.exception(f"Exception in search_catia_settings: {e}")
-        return json.dumps({"isError": True, "error": f"Internal Server Error in search_catia_settings: {str(e)}"}, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in search_catia_settings: {str(e)}", output_format)
 
 
 @mcp.tool()
@@ -673,6 +675,7 @@ def search_catia_samples(
     include_binary: bool = True,
     max_chars: int = 6000,
     limit: int = 10,
+    output_format: str = "",
 ) -> str:
     """
     Search official CATIA V5 sample files — both plain-text (.csv, .CATScript, .txt, .xml)
@@ -688,11 +691,12 @@ def search_catia_samples(
         include_binary: Include binary CAD/Excel samples indexed by relative path (default True)
         max_chars: Max characters per text sample when include_content=True (default 6000)
         limit: Max samples to return (default 10, max 30)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
         docs_db = get_docs_db()
         if not docs_db:
-            return _docs_missing_error()
+            return _docs_missing_error(output_format)
         res = docs_db.search_samples(
             query=query,
             ext=ext,
@@ -703,10 +707,10 @@ def search_catia_samples(
             max_chars=max_chars,
             limit=limit,
         )
-        return dump_compact_json(res)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_search_samples_card)
     except Exception as e:
         logger.exception(f"Exception in search_catia_samples: {e}")
-        return json.dumps({"isError": True, "error": f"Internal Server Error in search_catia_samples: {str(e)}"}, ensure_ascii=False)
+        return _tool_error(f"Internal Server Error in search_catia_samples: {str(e)}", output_format)
 
 
 if __name__ == "__main__":

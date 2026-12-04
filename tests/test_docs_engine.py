@@ -147,25 +147,25 @@ def test_portable_relative_db_relocation_and_linked_assets(tmp_path: Path, monke
     assert Path(linked_rel_paths["cceug_C2/samples/FHC_M03-05.CATPart"]["abs_path"]).exists()
 
     # Search binary CAD sample by filename + dynamically resolved abs_path
-    bin_smp = json.loads(mcp_server.search_catia_samples(query="FHC_M03", ext=".catpart"))
+    bin_smp = json.loads(mcp_server.search_catia_samples(query="FHC_M03", ext=".catpart", output_format="json"))
     assert bin_smp["total_matches"] == 1
     assert bin_smp["results"][0]["is_binary"] is True
     assert bin_smp["results"][0]["rel_path"] == "cceug_C2/samples/FHC_M03-05.CATPart"
     assert Path(bin_smp["results"][0]["abs_path"]).exists()
 
     # Text-only filter excludes binary CAD samples
-    txt_only = json.loads(mcp_server.search_catia_samples(query="FHC_M03", include_binary=False))
+    txt_only = json.loads(mcp_server.search_catia_samples(query="FHC_M03", include_binary=False, output_format="json"))
     assert txt_only["total_matches"] == 0
 
     # Settings cross-search works seamlessly
-    mcp_set = json.loads(mcp_server.search_catia_settings(query="dynamic resolution"))
+    mcp_set = json.loads(mcp_server.search_catia_settings(query="dynamic resolution", output_format="json"))
     assert not mcp_set.get("isError") and mcp_set["total_nls_matches"] >= 1
     assert any(d["doc_id"] == "bascuctg_C2/bascuctg0000.htm" for d in mcp_set["related_option_docs"])
 
     # Graceful error when docs DB is missing
     monkeypatch.setattr(mcp_server, "_docs_db_instance", None)
     monkeypatch.setattr(mcp_server, "resolve_docs_db_path", lambda: None)
-    missing_res = json.loads(mcp_server.search_catia_docs(query="Catalog"))
+    missing_res = json.loads(mcp_server.search_catia_docs(query="Catalog", output_format="json"))
     assert missing_res.get("isError") is True
 
 

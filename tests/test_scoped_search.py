@@ -41,7 +41,7 @@ def test_parse_catrsc_accelerator_and_classify(tmp_path):
 
 def test_search_catia_api_opt_in_catnls_and_compact_controls():
     # Default: include_catnls=False does NOT probe CATNls on 0 COM hits
-    raw_default = search_catia_api(query="OpenInNewWnd")
+    raw_default = search_catia_api(query="OpenInNewWnd", output_format="json")
     data_default = json.loads(raw_default)
     assert data_default["total_matches"] == 0
     assert "related_catnls_headers" not in data_default
@@ -49,13 +49,13 @@ def test_search_catia_api_opt_in_catnls_and_compact_controls():
     # Opt-in: include_catnls=True probes *.CATNls/*.CATRsc
     docs_path = resolve_docs_db_path()
     if docs_path and docs_path.exists():
-        raw_opt_in = search_catia_api(query="OpenInNewWnd", include_catnls=True)
+        raw_opt_in = search_catia_api(query="OpenInNewWnd", include_catnls=True, output_format="json")
         data_opt_in = json.loads(raw_opt_in)
         assert "related_catnls_headers" in data_opt_in
         assert any("OpenInNewWnd" in e["nls_key"] for e in data_opt_in["related_catnls_headers"])
 
     # Compact + no cross links
-    raw_compact = search_catia_api(query="Pad", detail="compact", include_cross_links=False, limit=3)
+    raw_compact = search_catia_api(query="Pad", detail="compact", include_cross_links=False, limit=3, output_format="json")
     data_compact = json.loads(raw_compact)
     assert data_compact["total_matches"] > 0
     assert "related_recipes" not in data_compact
@@ -70,7 +70,7 @@ def test_search_catia_settings_scoped_headers_and_accelerators():
         pytest.skip("catalyst_docs.db not available on this machine")
 
     # 1. Headers scope omits related_option_docs & xml_roundtrip_hint
-    hdr_res = json.loads(search_catia_settings(query="OpenInNewWnd", scope="headers"))
+    hdr_res = json.loads(search_catia_settings(query="OpenInNewWnd", scope="headers", output_format="json"))
     assert hdr_res["scope"] == "headers"
     assert hdr_res["total_nls_matches"] > 0
     assert "related_option_docs" not in hdr_res
@@ -78,7 +78,7 @@ def test_search_catia_settings_scoped_headers_and_accelerators():
     assert all(e["entry_kind"] == "header" for e in hdr_res["nls_entries"])
 
     # 2. Accelerators scope ingests *.CATRsc and finds Ctrl+N
-    acc_res = json.loads(search_catia_settings(query="Ctrl+N", scope="accelerators"))
+    acc_res = json.loads(search_catia_settings(query="Ctrl+N", scope="accelerators", output_format="json"))
     assert acc_res["scope"] == "accelerators"
     assert acc_res["total_nls_matches"] > 0
     assert "related_option_docs" not in acc_res
@@ -90,11 +90,11 @@ def test_docs_and_samples_scoped_controls():
     if not docs_path or not docs_path.exists():
         pytest.skip("catalyst_docs.db not available on this machine")
 
-    doc_idx = json.loads(search_catia_docs(query="Catalog Batch Mode", include_snippet=False, limit=2))
+    doc_idx = json.loads(search_catia_docs(query="Catalog Batch Mode", include_snippet=False, limit=2, output_format="json"))
     assert doc_idx["total_matches"] > 0
     assert "snippet" not in doc_idx["results"][0]
 
-    smp_startup = json.loads(search_catia_samples(query="importMaterialLibrary", source="startup", limit=5))
+    smp_startup = json.loads(search_catia_samples(query="importMaterialLibrary", source="startup", limit=5, output_format="json"))
     assert smp_startup["total_matches"] > 0
     assert all(r["source"] == "startup" for r in smp_startup["results"])
 

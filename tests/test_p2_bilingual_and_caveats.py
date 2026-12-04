@@ -94,7 +94,7 @@ def test_caveat_miner_discovers_folder_and_inline_comment(tmp_path):
 
 
 def test_mcp_search_api_surfaces_cross_db_recipes():
-    raw = mcp_server.search_catia_api(query="export step")
+    raw = mcp_server.search_catia_api(query="export step", output_format="json")
     data = json.loads(raw)
     assert not data.get("isError")
     assert "related_recipes" in data
