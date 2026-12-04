@@ -250,10 +250,15 @@ class CatalystDB:
                 ).fetchall():
                     fts_rows.append(("interface", name, expand_camel_tokens(name), desc, fw, "", name, "", 0, 0))
 
-                for name, desc in cursor.execute(
-                    "SELECT name, COALESCE(description, '') FROM enums"
+                for name, desc, vjson in cursor.execute(
+                    "SELECT name, COALESCE(description, ''), COALESCE(values_json, '[]') FROM enums"
                 ).fetchall():
-                    fts_rows.append(("enum", name, expand_camel_tokens(name), desc, "", "", name, "", 0, 0))
+                    try:
+                        vnames = " ".join(v.get("name", "") for v in json.loads(vjson) if v.get("name"))
+                    except Exception:
+                        vnames = ""
+                    tokens = f"{expand_camel_tokens(name)} {vnames}".strip()
+                    fts_rows.append(("enum", name, tokens, desc, "", "", name, "", 0, 0))
 
                 prop_desc_expr = "COALESCE(description, '')" if has_prop_desc else "''"
                 for iface, name, ptype, ro, decl, desc in cursor.execute(
@@ -1169,11 +1174,14 @@ class CatalystDB:
             candidates = cursor.fetchall()
             for cand in candidates:
                 cand_vals = json.loads(cand["values_json"])
-                for idx, v in enumerate(cand_vals):
+                next_val = 0
+                for v in cand_vals:
+                    resolved_val = v.get("value", next_val)
+                    next_val = (resolved_val + 1) if isinstance(resolved_val, int) else (next_val + 1)
                     if v.get("name", "").lower() == member_to_search.lower():
                         row = cand
                         if value is None:
-                            value = idx
+                            value = resolved_val
                         break
                 if row:
                     break
@@ -1182,9 +1190,11 @@ class CatalystDB:
             return None
 
         values = json.loads(row["values_json"])
-        for idx, item in enumerate(values):
+        next_val = 0
+        for item in values:
             if "value" not in item:
-                item["value"] = idx
+                item["value"] = next_val
+            next_val = (item["value"] + 1) if isinstance(item["value"], int) else (next_val + 1)
 
         enum_data: Dict[str, Any] = {
             "name": row["name"],

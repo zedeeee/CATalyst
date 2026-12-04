@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 _WS_RE = re.compile(r"\s+")
 _DANGLING_SEE_RE = re.compile(r"(?:\s*\(\s*see(?:\s+also)?|\s+The\s+created\s+[a-z]+)\s*$", re.IGNORECASE)
+_META_SECTION_DT_RE = re.compile(r"^(?:example|parameters|returns|see\s+also)\b", re.IGNORECASE)
+_META_INLINE_LABEL_RE = re.compile(r"^(?:example|see\s+also)\s*:?$", re.IGNORECASE)
 
 
 def _clean_text(text: str) -> str:
@@ -24,7 +26,7 @@ def _clean_text(text: str) -> str:
 
 
 def _extract_text_before_nested_blocks(node: Any) -> str:
-    """Collect text from node children before any nested <dl> or <pre> block."""
+    """Collect text from node children before any nested <dl>, <pre>, or <table> block."""
     if node is None:
         return ""
     parts: List[str] = []
@@ -37,9 +39,102 @@ def _extract_text_before_nested_blocks(node: Any) -> str:
         elif tag is None:
             parts.append(str(child))
         else:
-            # Strip trailing nested dl/pre inside wrapped inline nodes if any
-            if hasattr(child, "find") and child.find(("dl", "pre")):
+            # Strip trailing nested dl/pre/table inside wrapped inline nodes if any
+            if hasattr(child, "find") and child.find(["dl", "pre", "table"]):
                 parts.append(_extract_text_before_nested_blocks(child))
+            else:
+                parts.append(child.get_text(" ", strip=False))
+    return _clean_text("".join(parts))
+
+
+def _render_value_dl(dl_tag: Any) -> tuple[str, bool]:
+    """
+    Serialize a nested <dl> legal/possible-values list until any meta section (<dt>Example/Parameters/Returns).
+    Returns (rendered_text, hit_meta_section).
+    """
+    entries: List[tuple[str, str]] = []
+    hit_meta = False
+    for dt in dl_tag.find_all("dt", recursive=False):
+        label = _clean_text(dt.get_text(" ", strip=True))
+        if _META_SECTION_DT_RE.match(label):
+            hit_meta = True
+            break
+        desc = ""
+        for sib in dt.find_next_siblings():
+            sib_tag = getattr(sib, "name", None)
+            if sib_tag == "dt":
+                break
+            if sib_tag == "dd":
+                desc = _extract_text_before_nested_blocks(sib)
+                break
+        if label or desc:
+            entries.append((label, desc))
+
+    if not entries:
+        return "", hit_meta
+
+    has_desc = any(desc for _, desc in entries)
+    if not has_desc:
+        return ", ".join(label for label, _ in entries if label), hit_meta
+
+    rendered_items: List[str] = []
+    for label, desc in entries:
+        if label and desc:
+            sep = " " if label.endswith(":") else ": "
+            rendered_items.append(f"{label}{sep}{desc}")
+        else:
+            rendered_items.append(label or desc)
+    return "; ".join(rendered_items), hit_meta
+
+
+def _render_value_table(table_tag: Any) -> str:
+    """Serialize a nested legal-values <table> into compact key/description items."""
+    rows: List[str] = []
+    for tr in table_tag.find_all("tr"):
+        cells = [_clean_text(td.get_text(" ", strip=True)) for td in tr.find_all(["td", "th"], recursive=False)]
+        cells = [c for c in cells if c]
+        if not cells:
+            continue
+        if len(cells) >= 2:
+            head, tail = cells[0], " — ".join(cells[1:])
+            sep = " " if head.endswith(":") else ": "
+            rows.append(f"{head}{sep}{tail}")
+        else:
+            rows.append(cells[0])
+    return "; ".join(rows)
+
+
+def _extract_member_text(node: Any) -> str:
+    """
+    Collect member/parameter/returns documentation while preserving nested legal-value
+    <dl> and <table> lists, stopping before <pre> code examples or meta sections.
+    """
+    if node is None:
+        return ""
+    parts: List[str] = []
+    for child in node.children:
+        tag = getattr(child, "name", None)
+        if tag in ("pre", "h2", "hr"):
+            break
+        if tag in ("b", "strong", "i") and _META_INLINE_LABEL_RE.match(_clean_text(child.get_text(" ", strip=True))):
+            break
+        if tag == "dl":
+            rendered, hit_meta = _render_value_dl(child)
+            if rendered:
+                parts.append(f" {rendered} ")
+            if hit_meta:
+                break
+        elif tag == "table":
+            rendered = _render_value_table(child)
+            if rendered:
+                parts.append(f" {rendered} ")
+        elif tag == "br":
+            parts.append(" ")
+        elif tag is None:
+            parts.append(str(child))
+        else:
+            if hasattr(child, "find") and child.find(["dl", "pre", "table"]):
+                parts.append(f" {_extract_member_text(child)} ")
             else:
                 parts.append(child.get_text(" ", strip=False))
     return _clean_text("".join(parts))
@@ -66,7 +161,7 @@ def _extract_member_doc(table_tag: Any) -> Dict[str, Any]:
 
     first_dd = target_dl.find("dd")
     if first_dd:
-        doc["description"] = _extract_text_before_nested_blocks(first_dd)
+        doc["description"] = _extract_member_text(first_dd)
 
     for dt in target_dl.find_all("dt"):
         dt_label = _clean_text(dt.get_text(" ", strip=True)).lower()
@@ -82,12 +177,12 @@ def _extract_member_doc(table_tag: Any) -> Dict[str, Any]:
                     continue
                 p_name = tt.get_text(strip=True)
                 p_dd = p_dt.find_next_sibling("dd")
-                p_desc = _extract_text_before_nested_blocks(p_dd)
+                p_desc = _extract_member_text(p_dd)
                 if p_name and p_desc:
                     doc["param_docs"][p_name] = p_desc
         elif "returns:" in dt_label:
             ret_dd = dt.find_next_sibling("dd")
-            ret_text = _extract_text_before_nested_blocks(ret_dd)
+            ret_text = _extract_member_text(ret_dd)
             if ret_text:
                 doc["returns_desc"] = ret_text
 
@@ -175,6 +270,42 @@ class CatiaHtmlParser:
                     "name": val_name,
                     "description": val_desc
                 })
+
+        # Fallback: parse C++/IDL-style <pre>enum EnumName { A, B, ... }</pre> blocks
+        if not enum_data["values"]:
+            for pre in soup.find_all("pre"):
+                pre_text = pre.get_text("\n", strip=False)
+                pre_text = re.sub(r"/\*.*?\*/", " ", pre_text, flags=re.S)
+                pre_text = re.sub(r"//[^\r\n]*", " ", pre_text)
+                m = re.search(r"\benum\s+([A-Za-z_]\w*)\s*\{(.*?)\}", pre_text, re.S | re.I)
+                if not m:
+                    continue
+                parsed_name, body = m.group(1), m.group(2)
+                if enum_data["name"] and parsed_name.lower() != enum_data["name"].lower():
+                    continue
+                if not enum_data["name"]:
+                    enum_data["name"] = parsed_name
+                for token in body.split(","):
+                    item_raw = token.strip()
+                    if not item_raw:
+                        continue
+                    explicit_val = None
+                    if "=" in item_raw:
+                        lhs, rhs = item_raw.split("=", 1)
+                        member = lhs.strip()
+                        try:
+                            explicit_val = int(rhs.strip(), 0)
+                        except ValueError:
+                            explicit_val = None
+                    else:
+                        member = item_raw
+                    if member and re.fullmatch(r"[A-Za-z_]\w*", member):
+                        entry: Dict[str, Any] = {"name": member, "description": ""}
+                        if explicit_val is not None:
+                            entry["value"] = explicit_val
+                        enum_data["values"].append(entry)
+                if enum_data["values"]:
+                    break
 
         return enum_data
 

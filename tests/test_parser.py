@@ -160,4 +160,197 @@ def test_parse_multiline_func_return_type(parser, tmp_path):
     ]
 
 
+def test_parse_enum_pre_block_and_explicit_values(parser, tmp_path):
+    """Ensure <pre>enum X { ... }</pre> enums preserve order, skip example <pre>, and capture explicit values."""
+    html_content = """
+    <html><body>
+    <h1>CatMeasurableName <font size=-1>(Enumeration)</font></h1>
+    <pre>
+    enum <b>CatMeasurableName</b> {
+      CatMeasurableUnknown,
+      CatMeasurable,
+      CatMeasurableVolume,
+      CatMeasurableSurface,
+      CatMeasurableCylinder,
+      CatMeasurableSphere,
+      CatMeasurableCone,
+      CatMeasurablePlane,
+      CatMeasurableCurve,
+      CatMeasurableCircle,
+      CatMeasurableLine,
+      CatMeasurablePoint,
+      CatMeasurableAxisSystem
+    }
+    </pre>
+    <b><i> </i></b><br>
+    <pre>
+    Dim maType
+    set maType = maObject.MAType
+    </pre>
+    </body></html>
+    """
+    fw_dir = tmp_path / "SpaceAnalysisInterfaces"
+    fw_dir.mkdir()
+    fp = fw_dir / "enum_CatMeasurableName_40819.htm"
+    fp.write_text(html_content, encoding="utf-8")
+
+    data = parser.parse_enum(fp)
+    assert data["name"] == "CatMeasurableName"
+    assert [v["name"] for v in data["values"]] == [
+        "CatMeasurableUnknown",
+        "CatMeasurable",
+        "CatMeasurableVolume",
+        "CatMeasurableSurface",
+        "CatMeasurableCylinder",
+        "CatMeasurableSphere",
+        "CatMeasurableCone",
+        "CatMeasurablePlane",
+        "CatMeasurableCurve",
+        "CatMeasurableCircle",
+        "CatMeasurableLine",
+        "CatMeasurablePoint",
+        "CatMeasurableAxisSystem",
+    ]
+
+    # Explicit assignments + comments + decoy <pre> with different enum name
+    explicit_html = """
+    <html><body>
+    <h1>CustomMode <font size=-1>(Enumeration)</font></h1>
+    <pre>enum OtherEnum { WrongMember }</pre>
+    <pre>
+    enum <b>CustomMode</b> {
+      // leading comment
+      ModeAlpha = 10, /* inline comment */
+      ModeBeta,
+      ModeNeg = -1
+    }
+    </pre>
+    </body></html>
+    """
+    fp2 = fw_dir / "enum_CustomMode_1.htm"
+    fp2.write_text(explicit_html, encoding="utf-8")
+    data2 = parser.parse_enum(fp2)
+    assert data2["values"] == [
+        {"name": "ModeAlpha", "description": "", "value": 10},
+        {"name": "ModeBeta", "description": ""},
+        {"name": "ModeNeg", "description": "", "value": -1},
+    ]
+
+
+def test_parse_enum_dt_tt_regression(parser, tmp_path):
+    """Standard <dt><tt> enums must remain intact without duplication or reordering."""
+    html_content = """
+    <html><body>
+    <h1>CatProductSource <font size=-1>(Enumeration)</font></h1>
+    <b><i>Product source.</i></b><br>
+    <dl>
+      <dt><tt>catProductSourceUnknown</tt></dt><dd>Unknown source.</dd>
+      <dt><tt>catProductMade</tt></dt><dd>Made in-house.</dd>
+      <dt><tt>catProductBought</tt></dt><dd>Bought externally.</dd>
+    </dl>
+    </body></html>
+    """
+    fw_dir = tmp_path / "ProductStructureInterfaces"
+    fw_dir.mkdir()
+    fp = fw_dir / "enum_CatProductSource_25059.htm"
+    fp.write_text(html_content, encoding="utf-8")
+
+    data = parser.parse_enum(fp)
+    assert data["name"] == "CatProductSource"
+    assert data["description"] == "Product source."
+    assert data["values"] == [
+        {"name": "catProductSourceUnknown", "description": "Unknown source."},
+        {"name": "catProductMade", "description": "Made in-house."},
+        {"name": "catProductBought", "description": "Bought externally."},
+    ]
+
+
+def test_parse_member_legal_values_dl_table_and_params(parser, tmp_path):
+    """Nested <dl> and <table> legal-value blocks in props/methods/params must be preserved without leaking <pre> Examples."""
+    html_content = """
+    <html><body>
+    <script>generatedFatherClass('interface_SyntheticAxis_1','SyntheticAxis','0');</script>
+    <b><i>Synthetic fixture.</i></b><hr>
+    <a name="AxisLineType"><dt>
+    <table><tr><td>o Property <b>AxisLineType</b>(<td>) As <script>activateLink('long','long')</script></table></dt>
+    <dl>
+      <dd>
+        Returns or sets the axis line type.
+        <br><b>Legal values</b>:
+        <dl>
+          <dt>1</dt>
+          <dd>Major axis</dd>
+          <dt>2</dt>
+          <dd>Minor axis</dd>
+          <dt>3</dt>
+          <dd>Normal to element</dd>
+        </dl>
+      </dd>
+      <dt><b>Example</b>:
+      <dd>
+        <pre>Dim oType
+Set oType = AxisLine.AxisLineType</pre>
+      </dd>
+    </dl>
+
+    <a name="ConstraintCreationMode"><dt>
+    <table><tr><td>o Property <b>ConstraintCreationMode</b>(<td>) As <script>activateLink('CatAsmConstraintCreationMode','CatAsmConstraintCreationMode')</script></table></dt>
+    <dl>
+      <dd>
+        Returns or sets the constraint creation mode.
+        <br><b>Legal values</b>:
+        <table>
+          <tr><td>catUseAnyGeometry</td><td>Any kind of geometry</td></tr>
+          <tr><td>catUsePublishedGeometryChildLevel</td><td>Direct child published geometry</td></tr>
+        </table>
+        <dl>
+          <dt><b>Example:</b>
+          <dd><pre>Set Mode = Att.ConstraintCreationMode</pre>
+        </dl>
+      </dd>
+    </dl>
+
+    <a name="SetMode"><dt>
+    <table><tr><td>o Sub <b>SetMode</b>(<td><script>activateLink('CATBSTR','CATBSTR')</script> <td><tt>iMode</tt>)</table></dt>
+    <dl>
+      <dd><span>Sets the mode.<pre>Dim ignoredExample</pre></span>
+      <dl>
+        <dt><b>Parameters:</b>
+        <dd>
+          <dl>
+            <dt><tt>iMode</tt>
+            <dd>Mode identifier.<br><b>Legal values</b>:
+              <dl>
+                <dt>"STRUCTURAL"</dt>
+                <dt>"THERMAL"</dt>
+              </dl>
+            </dd>
+          </dl>
+      </dl>
+    </dl>
+    </body></html>
+    """
+    fw_dir = tmp_path / "CATGSMIDLItf"
+    fw_dir.mkdir()
+    fp = fw_dir / "interface_SyntheticAxis_1.htm"
+    fp.write_text(html_content, encoding="utf-8")
+
+    data = parser.parse_interface(fp)
+    props = {p["name"]: p["description"] for p in data["properties"]}
+    assert "1: Major axis" in props["AxisLineType"]
+    assert "2: Minor axis" in props["AxisLineType"]
+    assert "3: Normal to element" in props["AxisLineType"]
+    assert "Dim oType" not in props["AxisLineType"]
+
+    assert "catUseAnyGeometry: Any kind of geometry" in props["ConstraintCreationMode"]
+    assert "catUsePublishedGeometryChildLevel: Direct child published geometry" in props["ConstraintCreationMode"]
+    assert "Att.ConstraintCreationMode" not in props["ConstraintCreationMode"]
+
+    meth = data["methods"][0]
+    assert meth["description"] == "Sets the mode."
+    assert "ignoredExample" not in meth["description"]
+    assert '"STRUCTURAL", "THERMAL"' in meth["params"][0]["description"]
+
+
+
 
