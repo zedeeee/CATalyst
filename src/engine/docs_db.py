@@ -871,7 +871,7 @@ class CatalystDocsDB:
                     "doc_id": d["doc_id"],
                     "title": d["title"],
                     "module": d["module"],
-                    "options_anchors": d["options_anchors"],
+                    "options_anchors": d.get("options_anchors"),
                 }
                 for d in doc_res["results"]
             ]

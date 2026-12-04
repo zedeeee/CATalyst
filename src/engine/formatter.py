@@ -639,7 +639,9 @@ def format_usecases_card(data: Dict[str, Any]) -> str:
     if err:
         return err
 
-    target = ".".join(p for p in (data.get("interface"), data.get("member")) if p) or "Query"
+    target = ".".join(p for p in (data.get("interface"), data.get("member")) if p)
+    if not target:
+        target = f'"{data["query"]}"' if data.get("query") else "Query"
     lines: List[str] = [f"# Usecases: {target}"]
     entries = data.get("usecases") or []
     _append_kv_bar(
