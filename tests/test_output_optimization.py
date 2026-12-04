@@ -175,12 +175,14 @@ def test_configurable_output_format_modes_and_env_override(monkeypatch):
     assert uc_single.startswith("# Usecases: Product")
     assert "```" in uc_single
 
-    rec_toc = mcp_server.search_catia_recipes(query="export step")
-    assert rec_toc.startswith('# Recipes: "export step"')
-    assert "## Directory" in rec_toc
-    rec_single = mcp_server.search_catia_recipes(query="export step", index="1")
+    rec_single = mcp_server.search_catia_recipes(query="export step")
     assert rec_single.startswith('# Recipes: "export step"')
     assert "```" in rec_single
+    rec_multi = mcp_server.search_catia_recipes(query="Pad", detail="toc")
+    assert rec_multi.startswith('# Recipes: "Pad"')
+    assert "## Directory" in rec_multi
+    rec_pick = mcp_server.search_catia_recipes(query="Pad", index="1")
+    assert "```" in rec_pick
 
     syn_card = mcp_server.get_catia_search_syntax(workbench="PartDesign")
     assert syn_card.startswith("# Search Syntax: PartDesign")
@@ -271,7 +273,7 @@ def test_docs_settings_samples_card_renderers_and_real_budget():
         sec_card = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", section="#3")
         assert sec_card.startswith("# Creating Lines")
         assert "Point-Point" in sec_card
-        assert "Page Assets: Images(" in sec_card
+        assert "Assets: Images(" in sec_card
         assert len(toc_card) + len(sec_card) < 4000
 
         warn_card = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", view="warnings")
@@ -309,3 +311,22 @@ def test_lossless_member_drilldown_and_zero_silent_loss():
     # 4. Enum full detail disables 140-char truncation
     enum_card = mcp_server.get_catia_enum(name="CatHoleType", detail="full")
     assert "Some enum descriptions truncated" not in enum_card
+
+    # 5. Non-zero asset hint omits zero-count categories
+    from src.engine.formatter import format_doc_page_card
+
+    sec_card = format_doc_page_card({
+        "doc_id": "prtug_C2/prtugbt0500.htm",
+        "title": "Sketch-Based Features",
+        "view_mode": "section",
+        "section_filter": "#2",
+        "section_matched": True,
+        "selected_section": {"index": 2, "title": "Intro", "line_start": 5, "line_end": 12, "char_count": 200},
+        "body_text": "Section body text.",
+        "images_count": 0,
+        "linked_docs_count": 25,
+        "linked_files_count": 0,
+    })
+    assert '> Assets: Linked Docs(25) -> pass `view="assets"`' in sec_card
+    assert "Images(0)" not in sec_card
+    assert "Linked Files(0)" not in sec_card

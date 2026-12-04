@@ -231,12 +231,12 @@ def _slice_doc_section(
     return body_text, False, [], None
 
 
-def _extract_lead_summary(body_text: str, max_chars: int = 360) -> str:
-    """Extract concise opening paragraph(s) before the first subheading for TOC cards."""
+def _extract_lead_summary(body_text: str, max_chars: int = 520) -> str:
+    """Extract concise opening paragraph(s) before the first subheading, breaking cleanly on sentence boundaries."""
     if not body_text:
         return ""
     lines = body_text.splitlines()
-    picked: List[str] = []
+    lead_lines: List[str] = []
     skipped_h1 = False
     for ln in lines:
         s = ln.strip()
@@ -247,13 +247,25 @@ def _extract_lead_summary(body_text: str, max_chars: int = 360) -> str:
             break
         if re.match(r"^#{2,4}\s+", s):
             break
-        picked.append(ln)
-        if sum(len(x) + 1 for x in picked) >= max_chars:
-            break
-    summary = "\n".join(picked).strip()
-    if len(summary) > max_chars:
-        summary = summary[:max_chars].rsplit(" ", 1)[0].rstrip() + "..."
-    return summary
+        lead_lines.append(ln)
+    full_lead = "\n".join(lead_lines).strip()
+    if len(full_lead) <= max_chars:
+        return full_lead
+
+    window = full_lead[:max_chars]
+    min_keep = int(max_chars * 0.45)
+    cut_pos = 0
+    for m in re.finditer(r"[.!?。](?=\s|$)|\n", window):
+        end_idx = m.end()
+        if end_idx >= min_keep:
+            cut_pos = end_idx
+    if cut_pos > 0:
+        cut = window[:cut_pos].rstrip()
+    else:
+        cut = window.rsplit(" ", 1)[0].rstrip() or window.rstrip()
+
+    rem = max(1, len(full_lead) - len(cut))
+    return f'{cut}\n… (truncated, {rem} more chars -> pass view="full")'
 
 
 class CatalystDocsDB:
@@ -343,7 +355,7 @@ class CatalystDocsDB:
                     p.summary,
                     p.warnings,
                     p.images_json{extra_cols},
-                    snippet(doc_pages_fts, 5, '[', ']', '...', 24) AS snippet,
+                    snippet(doc_pages_fts, 5, '', '', '...', 24) AS snippet,
                     (
                         bm25(doc_pages_fts, 10.0, 8.0, 8.0, 5.0, 4.0, 1.0)
                         + CASE WHEN p.doc_id LIKE '%Source%.htm' THEN 4.0 ELSE 0.0 END
@@ -402,7 +414,8 @@ class CatalystDocsDB:
             warn_preview = (r["warnings"] or "").strip()
             if len(warn_preview) > 220:
                 warn_preview = warn_preview[:220] + "..."
-            clean_snip = re.sub(r"\s+", " ", (r["snippet"] or "")).strip()
+            raw_snip = re.sub(r"(?:^|\s)#+\s+", " ", (r["snippet"] or ""))
+            clean_snip = re.sub(r"\s+", " ", raw_snip).strip()
 
             item: Dict[str, Any] = {
                 "doc_id": r["doc_id"],

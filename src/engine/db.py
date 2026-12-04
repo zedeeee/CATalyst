@@ -4,6 +4,7 @@ Provides a clean Python API over the generated SQLite database for fast retrieva
 """
 
 import os
+import re
 import json
 import fnmatch
 import sqlite3
@@ -787,17 +788,62 @@ class CatalystDB:
             self._comm_fts_sig = sig
             return mem, recipes
 
+    @staticmethod
+    def _rank_and_dedupe_official_recipes(
+        entries: List[Dict[str, Any]],
+        query: str,
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        """
+        Prioritize full token coverage and multi-line scripts over 1-line boilerplate,
+        and collapse duplicate 1-2 line official stubs sharing (interface, title prefix).
+        """
+        if not entries:
+            return []
+        tokens = [w for w in re.split(r"\W+", query.lower()) if len(w) >= 2]
+        if not tokens:
+            tokens = [w for w in query.lower().split() if w]
+
+        scored: List[tuple[int, int, int, Dict[str, Any]]] = []
+        for idx, entry in enumerate(entries):
+            blob = " ".join(
+                str(entry.get(k) or "")
+                for k in ("interface", "title", "tags", "context", "code")
+            ).lower()
+            matched_tokens = sum(1 for tok in tokens if tok in blob)
+            code_lines = len((entry.get("code") or "").splitlines())
+            is_substantive = 1 if code_lines >= 3 else 0
+            scored.append((-matched_tokens, -is_substantive, idx, entry))
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        deduped: List[Dict[str, Any]] = []
+        seen_short_stubs: Set[tuple[str, str]] = set()
+        for _, is_substantive, _, entry in scored:
+            if not is_substantive:
+                raw_title = (entry.get("title") or "").strip()
+                prefix = re.sub(r"\s*\([^)]*\)\s*$", "", raw_title).strip().lower()
+                stub_key = ((entry.get("interface") or "").lower(), prefix)
+                if stub_key in seen_short_stubs:
+                    continue
+                seen_short_stubs.add(stub_key)
+            deduped.append(entry)
+            if len(deduped) >= limit:
+                break
+        return deduped
+
     def _search_community_recipes(
         self,
         query: str,
         workbench: Optional[str] = None,
         limit: int = 5,
-    ) -> List[Dict[str, Any]]:
+        _return_meta: bool = False,
+    ) -> Any:
         """BM25 FTS5 search over hot-loaded community recipes with OR/CamelCase/substring fallback."""
         search_wb = workbench.strip().lower() if workbench else None
         mem, recipes = self._get_community_fts()
         if not recipes:
-            return []
+            return ([], False) if _return_meta else []
 
         def _run_fts(expr: str) -> List[Dict[str, Any]]:
             if not expr:
@@ -823,6 +869,7 @@ class CatalystDB:
                         break
                 return matched
 
+        used_or = False
         fts_and = _format_fts_query(query, joiner=" AND ")
         hits = _run_fts(fts_and)
         if not hits:
@@ -833,6 +880,7 @@ class CatalystDB:
             fts_or = _format_fts_query(query, joiner=" OR ")
             if fts_or and fts_or != fts_and:
                 hits = _run_fts(fts_or)
+                used_or = bool(hits)
         if not hits:
             q_words = [w for w in query.strip().lower().split() if w]
             for rc in recipes:
@@ -843,7 +891,10 @@ class CatalystDB:
                     hits.append(rc)
                     if len(hits) >= limit:
                         break
-        return hits[:limit]
+            if hits:
+                used_or = False
+        out = hits[:limit]
+        return (out, used_or) if _return_meta else out
 
     def search_recipes(
         self,
@@ -865,6 +916,9 @@ class CatalystDB:
 
         official_results: List[Dict[str, Any]] = []
         community_results: List[Dict[str, Any]] = []
+        official_used_or = False
+        comm_used_or = False
+        fetch_limit = max(limit * 6, 30)
 
         # 1. Official Usecases Search from DB (FTS5 BM25 first, fallback to LIKE)
         if target_src in ("all", "official"):
@@ -892,7 +946,7 @@ class CatalystDB:
                     ORDER BY rank ASC
                     LIMIT ?
                 """
-                params.append(limit)
+                params.append(fetch_limit)
                 cursor.execute(fts_sql, params)
                 return cursor.fetchall()
 
@@ -909,8 +963,10 @@ class CatalystDB:
                         fts_or = _format_fts_query(query, joiner=" OR ")
                         if fts_or and fts_or != fts_and:
                             rows = _exec_official_fts(fts_or)
+                            official_used_or = bool(rows)
                     if rows:
                         used_fts = True
+                        raw_official: List[Dict[str, Any]] = []
                         for r in rows:
                             entry = {
                                 "interface": r["interface_name"],
@@ -922,7 +978,8 @@ class CatalystDB:
                                 "context": r["context"],
                                 "code": r["code"]
                             }
-                            official_results.append(entry)
+                            raw_official.append(entry)
+                        official_results = self._rank_and_dedupe_official_recipes(raw_official, query, limit)
                 except Exception as e:
                     logger.debug(f"FTS5 recipe search fallback to LIKE: {e}")
 
@@ -948,10 +1005,11 @@ class CatalystDB:
 
                 where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
                 query_sql = f"SELECT * FROM usecases WHERE {where_sql} ORDER BY rowid ASC LIMIT ?"
-                params.append(limit)
+                params.append(fetch_limit)
 
                 cursor.execute(query_sql, params)
                 rows = cursor.fetchall()
+                raw_official = []
                 for r in rows:
                     entry = {
                         "interface": r["interface_name"],
@@ -963,16 +1021,28 @@ class CatalystDB:
                         "context": r["context"],
                         "code": r["code"]
                     }
-                    official_results.append(entry)
+                    raw_official.append(entry)
+                official_results = self._rank_and_dedupe_official_recipes(raw_official, query, limit)
 
         # 2. Community Recipes Search from data/recipes/ (no starvation when official fills limit)
         if target_src in ("all", "community"):
-            community_results = self._search_community_recipes(query=query, workbench=workbench, limit=limit)
+            community_results, comm_used_or = self._search_community_recipes(
+                query=query,
+                workbench=workbench,
+                limit=limit,
+                _return_meta=True,
+            )
 
         if target_src == "official":
             return official_results[:limit]
         if target_src == "community":
             return community_results[:limit]
+
+        # Do not pad strict AND hits from one track with loose OR fallback noise from the other
+        if community_results and not comm_used_or and official_used_or:
+            official_results = []
+        elif official_results and not official_used_or and comm_used_or:
+            community_results = []
 
         comm_quota = max(2, (limit + 1) // 2)
         merged: List[Dict[str, Any]] = []

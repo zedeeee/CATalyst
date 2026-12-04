@@ -276,17 +276,22 @@ def run_mcp_self_check(expect_docs_db: bool = False) -> Dict[str, object]:
     mcp_server._db_instance = None
     mcp_server._docs_db_instance = None
 
-    iface_res = json.loads(mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection"))
+    iface_res = json.loads(
+        mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection", output_format="json")
+    )
     if iface_res.get("isError") or iface_res.get("name") != "Pad":
         raise RuntimeError(f"MCP get_catia_interface failed: {iface_res}")
 
-    recipe_res = json.loads(mcp_server.search_catia_recipes(query="STEP", limit=1))
+    recipe_res = json.loads(mcp_server.search_catia_recipes(query="STEP", limit=1, output_format="json"))
     if recipe_res.get("isError") or recipe_res.get("total_matches", 0) < 1:
         raise RuntimeError(f"MCP search_catia_recipes failed: {recipe_res}")
 
     docs_active = False
     docs_db = mcp_server.get_docs_db()
     if docs_db is not None:
+        docs_res = json.loads(mcp_server.search_catia_docs(query="Catalog", limit=1, output_format="json"))
+        if docs_res.get("isError"):
+            raise RuntimeError(f"MCP search_catia_docs failed: {docs_res}")
         docs_active = True
     elif expect_docs_db:
         raise RuntimeError("Expected dist/local/catalyst_docs.db to be active, but get_docs_db() returned None.")

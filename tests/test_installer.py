@@ -200,6 +200,59 @@ class TestChmUnpackerAndInstaller(unittest.TestCase):
                 f"install.ps1 must stay pure ASCII to avoid Windows PowerShell 5.1 codepage parsing bugs: {exc}"
             )
 
+    def test_run_mcp_self_check_succeeds_under_default_card_mode(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CATALYST_OUTPUT_FORMAT", None)
+            res = installer.run_mcp_self_check(expect_docs_db=False)
+        self.assertTrue(res["core_ok"])
+        self.assertIn(res["active_tools"], (6, 10))
+
+    def test_mcp_stdio_handshake_smoke(self):
+        import asyncio
+        import sys
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+
+        project_root = Path(__file__).resolve().parent.parent
+
+        async def _probe():
+            server_params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "src.mcp.server"],
+                cwd=str(project_root),
+                env=dict(os.environ),
+            )
+            async with stdio_client(server_params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools_resp = await session.list_tools()
+                    tool_names = {t.name for t in tools_resp.tools}
+                    call_resp = await session.call_tool(
+                        "get_catia_interface",
+                        {"name": "Pad", "member_name": "GetDirection"},
+                    )
+                    text = "".join(
+                        getattr(block, "text", "") for block in (call_resp.content or [])
+                    )
+                    return tool_names, text
+
+        tool_names, card_text = asyncio.run(_probe())
+        expected_tools = {
+            "get_catia_interface",
+            "get_catia_usecases",
+            "search_catia_recipes",
+            "get_catia_search_syntax",
+            "search_catia_api",
+            "get_catia_enum",
+            "search_catia_docs",
+            "get_catia_doc_page",
+            "search_catia_settings",
+            "search_catia_samples",
+        }
+        self.assertTrue(expected_tools.issubset(tool_names))
+        self.assertTrue(card_text.startswith("# Pad"))
+        self.assertIn("GetDirection", card_text)
+
 
 if __name__ == "__main__":
     unittest.main()
