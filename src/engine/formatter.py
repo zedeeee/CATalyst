@@ -478,6 +478,17 @@ def _append_doc_assets(lines: List[str], data: Dict[str, Any]) -> None:
         _append_compact_list(lines, "Images", rel_imgs, inline_threshold=3)
 
 
+def _format_nonzero_assets_line(img_cnt: int, ldoc_cnt: int, lfile_cnt: int) -> Optional[str]:
+    nonzero = [
+        f"{lbl}({cnt})"
+        for lbl, cnt in (("Images", img_cnt), ("Linked Docs", ldoc_cnt), ("Linked Files", lfile_cnt))
+        if cnt > 0
+    ]
+    if not nonzero:
+        return None
+    return f"> Assets: {', '.join(nonzero)} -> pass `view=\"assets\"`"
+
+
 def format_doc_page_card(data: Dict[str, Any]) -> str:
     """
     Render get_catia_doc_page payload as structured Markdown.
@@ -568,11 +579,13 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
                     lines.append(f"> - {w}")
             else:
                 lines.append(f"> Warnings: {len(warn_items)} items -> pass `view=\"warnings\"`")
-        img_cnt = data.get("images_count", 0)
-        ldoc_cnt = data.get("linked_docs_count", 0)
-        lfile_cnt = data.get("linked_files_count", 0)
-        if img_cnt or ldoc_cnt or lfile_cnt:
-            lines.append(f"> Assets: Images({img_cnt}), Linked Docs({ldoc_cnt}), Linked Files({lfile_cnt}) -> pass `view=\"assets\"`")
+        asset_hint = _format_nonzero_assets_line(
+            data.get("images_count", 0),
+            data.get("linked_docs_count", 0),
+            data.get("linked_files_count", 0),
+        )
+        if asset_hint:
+            lines.append(asset_hint)
         lines.append("> Full Page: pass `view=\"full\"`")
         return "\n".join(lines)
 
@@ -610,11 +623,13 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
     if show_assets:
         _append_doc_assets(lines, data)
     else:
-        img_cnt = data.get("images_count", len(data.get("images") or []))
-        ldoc_cnt = data.get("linked_docs_count", len(data.get("linked_docs") or []))
-        lfile_cnt = data.get("linked_files_count", len(data.get("linked_files") or []))
-        if img_cnt or ldoc_cnt or lfile_cnt:
-            lines.append(f"\n> Page Assets: Images({img_cnt}), Linked Docs({ldoc_cnt}), Linked Files({lfile_cnt}) -> pass `view=\"assets\"`")
+        asset_hint = _format_nonzero_assets_line(
+            data.get("images_count", len(data.get("images") or [])),
+            data.get("linked_docs_count", len(data.get("linked_docs") or [])),
+            data.get("linked_files_count", len(data.get("linked_files") or [])),
+        )
+        if asset_hint:
+            lines.append(f"\n{asset_hint}")
     return "\n".join(lines)
 
 

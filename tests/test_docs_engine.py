@@ -394,3 +394,29 @@ def test_doc_toc_ambiguous_sections_and_sample_drilldown():
     assert "2/9 (has more" in smp_card
     assert "25 lines / 500 chars" in smp_card
     assert 'sample_id="<rel_path>"' in smp_card
+
+
+def test_lead_summary_sentence_boundary_and_clean_snippet():
+    from src.engine.docs_db import _extract_lead_summary, resolve_docs_db_path
+    from src.mcp import server as mcp_server
+
+    body = (
+        "# Fixing Elements Together\n\n"
+        "In this task, you are going to attach sketcher elements together by using the Fix Together command. "
+        "This capability lets you constrain a set of geometric elements even if constraints or dimensions are already defined for some of them. "
+        "Once constrained, the set is considered as rigid and can be easily moved just by dragging one of its elements.\n\n"
+        "One of the interest of this capability is to keep the flexibility of modifying constraints later on without breaking the whole assembly of sketch entities in the current active sketch.\n"
+        "## More Details\nBody after heading."
+    )
+    summary = _extract_lead_summary(body, max_chars=360)
+    assert "Once constrained, the set is considered as rigid and can be easily moved just by dragging one of its elements." in summary
+    assert 'more chars -> pass view="full")' in summary
+    assert "considered as..." not in summary
+
+    docs_path = resolve_docs_db_path()
+    if docs_path and docs_path.exists():
+        res = json.loads(mcp_server.search_catia_docs(query="Document Template", limit=3, output_format="json"))
+        for hit in res["results"]:
+            snip = hit.get("snippet", "")
+            assert "[" not in snip and "]" not in snip
+            assert not snip.lstrip().startswith("#")
