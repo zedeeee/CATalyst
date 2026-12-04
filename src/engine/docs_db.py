@@ -149,6 +149,113 @@ def _format_fts_tokens(query: str, joiner: str = " AND ") -> str:
     return joiner.join(f'"{t}"*' for t in tokens)
 
 
+_DOC_TOC_CHAR_THRESHOLD = 2500
+
+
+def _extract_sections_toc(body_text: str) -> List[Dict[str, Any]]:
+    """Parse Markdown H1-H4 headings (outside fenced code blocks) into an indexed TOC."""
+    if not body_text:
+        return []
+    lines = body_text.splitlines()
+    raw_headings: List[Tuple[int, int, str]] = []
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m:
+            raw_headings.append((idx, len(m.group(1)), m.group(2).strip()))
+
+    toc: List[Dict[str, Any]] = []
+    total = len(lines)
+    for pos, (start_idx, level, title) in enumerate(raw_headings):
+        next_start = raw_headings[pos + 1][0] if pos + 1 < len(raw_headings) else total
+        # Section own block lines (until next heading of any level) vs hierarchical span
+        hier_end = total
+        for j in range(pos + 1, len(raw_headings)):
+            if raw_headings[j][1] <= level:
+                hier_end = raw_headings[j][0]
+                break
+        slice_text = "\n".join(lines[start_idx:hier_end]).strip()
+        own_text = "\n".join(lines[start_idx:next_start]).strip()
+        toc.append({
+            "index": pos + 1,
+            "level": level,
+            "title": title,
+            "line_start": start_idx + 1,
+            "line_end": hier_end,
+            "char_count": len(slice_text),
+            "own_chars": len(own_text),
+        })
+    return toc
+
+
+def _slice_doc_section(
+    body_text: str,
+    sections_toc: List[Dict[str, Any]],
+    section: str,
+) -> Tuple[str, bool, List[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """
+    Slice a Markdown body by '#N' section index or heading substring.
+    Returns (sliced_body, matched, ambiguous_matches, selected_section).
+    """
+    lines = body_text.splitlines()
+    sec_raw = (section or "").strip()
+    if not sec_raw:
+        return body_text, False, [], None
+
+    # 1. Exact index selector: '#3' or '3'
+    idx_match = re.match(r"^#?(\d+)$", sec_raw)
+    if idx_match and sections_toc:
+        target_idx = int(idx_match.group(1))
+        for item in sections_toc:
+            if item["index"] == target_idx:
+                sliced = "\n".join(lines[item["line_start"] - 1 : item["line_end"]]).strip()
+                return sliced, True, [], item
+        return body_text, False, [], None
+
+    # 2. Substring match across indexed headings (exact title prioritized)
+    sec_low = sec_raw.lower()
+    exact_hits = [s for s in sections_toc if s["title"].lower() == sec_low]
+    hits = exact_hits if exact_hits else [s for s in sections_toc if sec_low in s["title"].lower()]
+    if hits:
+        chosen = hits[0]
+        sliced = "\n".join(lines[chosen["line_start"] - 1 : chosen["line_end"]]).strip()
+        ambiguous = hits if len(hits) > 1 else []
+        return sliced, True, ambiguous, chosen
+
+    return body_text, False, [], None
+
+
+def _extract_lead_summary(body_text: str, max_chars: int = 360) -> str:
+    """Extract concise opening paragraph(s) before the first subheading for TOC cards."""
+    if not body_text:
+        return ""
+    lines = body_text.splitlines()
+    picked: List[str] = []
+    skipped_h1 = False
+    for ln in lines:
+        s = ln.strip()
+        if not skipped_h1 and re.match(r"^#\s+", s):
+            skipped_h1 = True
+            continue
+        if skipped_h1 and re.match(r"^#{1,4}\s+", s):
+            break
+        if re.match(r"^#{2,4}\s+", s):
+            break
+        picked.append(ln)
+        if sum(len(x) + 1 for x in picked) >= max_chars:
+            break
+    summary = "\n".join(picked).strip()
+    if len(summary) > max_chars:
+        summary = summary[:max_chars].rsplit(" ", 1)[0].rstrip() + "..."
+    return summary
+
+
 class CatalystDocsDB:
     """Thread-safe read-only query engine over portable catalyst_docs.db."""
 
@@ -209,7 +316,7 @@ class CatalystDocsDB:
         sol_norm = (solution or "").strip()
         has_links = self._has_column("doc_pages", "linked_files_json")
 
-        def _exec(match_expr: str) -> List[sqlite3.Row]:
+        def _exec(match_expr: str) -> Tuple[List[sqlite3.Row], int]:
             where_parts = ["doc_pages_fts MATCH ?"]
             params: List[Any] = [match_expr]
             if cat_norm and cat_norm != "all":
@@ -222,7 +329,7 @@ class CatalystDocsDB:
                 where_parts.append("LOWER(p.solution) LIKE LOWER(?)")
                 params.append(f"%{sol_norm}%")
 
-            params.append(clamped)
+            where_sql = " AND ".join(where_parts)
             extra_cols = ", p.linked_files_json" if has_links else ""
             sql = f"""
                 SELECT
@@ -244,38 +351,46 @@ class CatalystDocsDB:
                     ) AS score
                 FROM doc_pages_fts
                 JOIN doc_pages p ON p.id = doc_pages_fts.rowid
-                WHERE {' AND '.join(where_parts)}
+                WHERE {where_sql}
                 ORDER BY score ASC
                 LIMIT ?
             """
             cur = self.conn.cursor()
-            cur.execute(sql, params)
-            return cur.fetchall()
+            cur.execute(sql, params + [clamped])
+            fetched = cur.fetchall()
+            if len(fetched) < clamped:
+                return fetched, len(fetched)
+            cur.execute(
+                f"SELECT COUNT(*) AS cnt FROM doc_pages_fts JOIN doc_pages p ON p.id = doc_pages_fts.rowid WHERE {where_sql}",
+                params,
+            )
+            total_avail = int(cur.fetchone()["cnt"])
+            return fetched, total_avail
 
-        rows = _exec(fts_and)
+        rows, total_avail = _exec(fts_and)
         fallback_used = False
         if not rows:
             camel_split = _split_camel_case(query)
             if camel_split != query:
                 fts_camel = _format_fts_tokens(camel_split, joiner=" AND ")
                 if fts_camel and fts_camel != fts_and:
-                    rows = _exec(fts_camel)
+                    rows, total_avail = _exec(fts_camel)
         if not rows and (" AND " in fts_and or _split_camel_case(query) != query):
             fts_or = _format_fts_tokens(_split_camel_case(query), joiner=" OR ")
             if fts_or:
-                rows = _exec(fts_or)
+                rows, total_avail = _exec(fts_or)
                 fallback_used = bool(rows)
         if not rows:
             for alt_q in expand_bilingual_queries(query):
                 alt_fts = _format_fts_tokens(alt_q, joiner=" AND ")
                 if alt_fts:
-                    rows = _exec(alt_fts)
+                    rows, total_avail = _exec(alt_fts)
                     if rows:
                         fallback_used = True
                         break
                 alt_or = _format_fts_tokens(alt_q, joiner=" OR ")
                 if alt_or and alt_or != alt_fts:
-                    rows = _exec(alt_or)
+                    rows, total_avail = _exec(alt_or)
                     if rows:
                         fallback_used = True
                         break
@@ -317,6 +432,8 @@ class CatalystDocsDB:
             "catia_release": meta.get("catia_release", "unknown"),
             "query": query,
             "total_matches": len(results),
+            "total_available": total_avail,
+            "has_more": total_avail > len(results),
             "results": results,
         }
         if cat_norm != "all":
@@ -331,13 +448,15 @@ class CatalystDocsDB:
         self,
         doc_id: str,
         section: str = "",
-        include_images: bool = True,
+        view: str = "auto",
+        include_images: Optional[bool] = None,
         max_chars: int = 12000,
         start_line: int = 0,
         end_line: int = 0,
     ) -> Optional[Dict[str, Any]]:
         """
-        Retrieve a single official documentation page.
+        Retrieve a single official documentation page with progressive TOC distillation and lossless section slicing.
+        view: 'auto' (TOC when long + multi-section, full when short), 'toc', 'full', 'warnings', or 'assets'.
         Resolves relative paths of HTML, images, and linked sample files against runtime CATALYST_DOC_ROOT.
         """
         meta = self.get_meta()
@@ -352,37 +471,53 @@ class CatalystDocsDB:
             return None
 
         row_dict = dict(row)
-        body = row_dict.get("body_text") or ""
-        sec_filter = (section or "").strip().lower()
-        section_matched = False
-        if sec_filter:
-            lines = body.splitlines()
-            start_idx = None
-            start_level = 6
-            for idx, ln in enumerate(lines):
-                m = re.match(r"^(#{1,4})\s+(.+)$", ln.strip())
-                if m and sec_filter in m.group(2).lower():
-                    start_idx = idx
-                    start_level = len(m.group(1))
-                    break
-            if start_idx is not None:
-                section_matched = True
-                end_idx = len(lines)
-                for idx in range(start_idx + 1, len(lines)):
-                    m = re.match(r"^(#{1,4})\s+", lines[idx].strip())
-                    if m and len(m.group(1)) <= start_level:
-                        end_idx = idx
-                        break
-                body = "\n".join(lines[start_idx:end_idx]).strip()
+        raw_body = row_dict.get("body_text") or ""
+        raw_warnings = (row_dict.get("warnings") or "").strip()
+        raw_imgs = json.loads(row_dict.get("images_json") or "[]")
+        raw_linked_docs = json.loads(row_dict.get("linked_docs_json") or "[]")
+        raw_linked_files = json.loads(row_dict.get("linked_files_json") or "[]")
 
-        if start_line > 0 or end_line > 0:
+        sections_toc = _extract_sections_toc(raw_body)
+        sec_filter = (section or "").strip()
+        has_slice = bool(sec_filter or start_line > 0 or end_line > 0)
+        view_norm = (view or "auto").strip().lower()
+        if view_norm not in ("auto", "toc", "full", "warnings", "assets"):
+            view_norm = "auto"
+
+        if view_norm in ("warnings", "assets"):
+            view_mode = view_norm
+        elif view_norm == "toc" and not has_slice:
+            view_mode = "toc"
+        elif has_slice:
+            view_mode = "section" if sec_filter else "lines"
+        elif view_norm == "auto" and len(raw_body) > _DOC_TOC_CHAR_THRESHOLD and len(sections_toc) >= 3:
+            view_mode = "toc"
+        else:
+            view_mode = "full"
+
+        resolved_include_images = True if include_images is None else bool(include_images)
+
+        body = raw_body
+        section_matched = False
+        ambiguous_matches: List[Dict[str, Any]] = []
+        selected_section: Optional[Dict[str, Any]] = None
+        if sec_filter and view_mode not in ("warnings", "assets"):
+            body, section_matched, ambiguous_matches, selected_section = _slice_doc_section(
+                raw_body, sections_toc, sec_filter
+            )
+
+        if (start_line > 0 or end_line > 0) and view_mode not in ("toc", "warnings", "assets"):
             lines = body.splitlines()
             s_idx = max(0, start_line - 1) if start_line > 0 else 0
             e_idx = end_line if end_line > 0 else len(lines)
             body = "\n".join(lines[s_idx:e_idx])
 
         truncated = False
-        if max_chars > 0 and len(body) > max_chars:
+        if view_mode == "toc":
+            body = ""
+        elif view_mode in ("warnings", "assets"):
+            body = ""
+        elif max_chars > 0 and len(body) > max_chars:
             omitted = len(body) - max_chars
             body = f"{body[:max_chars]}\n\n... [truncated {omitted} chars; pass section=... or larger max_chars]"
             truncated = True
@@ -402,6 +537,7 @@ class CatalystDocsDB:
                     had_unreachable_target = True
             return entry
 
+        warning_lines = [ln.strip() for ln in raw_warnings.splitlines() if ln.strip()]
         result: Dict[str, Any] = {
             "catia_release": meta.get("catia_release", "unknown"),
             "doc_root_resolved": str(doc_root_loc) if doc_root_loc else None,
@@ -412,16 +548,42 @@ class CatalystDocsDB:
             "solution": row_dict["solution"],
             "product_name": row_dict["product_name"],
             "category": row_dict["category"],
+            "view_mode": view_mode,
+            "body_chars": len(raw_body),
+            "body_lines": len(raw_body.splitlines()) if raw_body else 0,
             "ix_keywords": row_dict.get("ix_keywords") or "",
             "options_anchors": row_dict.get("options_anchors") or "",
             "headings": row_dict.get("headings") or "",
             "summary": row_dict.get("summary") or "",
-            "warnings": row_dict.get("warnings") or "",
+            "warnings": raw_warnings,
+            "warnings_count": len(warning_lines),
+            "images_count": len(raw_imgs),
+            "linked_docs_count": len(raw_linked_docs),
+            "linked_files_count": len(raw_linked_files),
             "section_filter": section or None,
             "section_matched": section_matched if sec_filter else None,
             "truncated": truncated,
             "body_text": body,
         }
+        if sections_toc:
+            result["sections_toc"] = sections_toc
+        if view_mode == "toc":
+            lead = _extract_lead_summary(raw_body)
+            if lead:
+                result["lead_summary"] = lead
+        if selected_section:
+            result["selected_section"] = selected_section
+        if ambiguous_matches:
+            result["section_ambiguous_matches"] = [
+                {
+                    "index": s["index"],
+                    "title": s["title"],
+                    "line_start": s["line_start"],
+                    "line_end": s["line_end"],
+                    "char_count": s["char_count"],
+                }
+                for s in ambiguous_matches
+            ]
 
         if doc_root_loc:
             page_fields, page_ok = _resolve_portable_target(doc_root_loc, row_dict["doc_id"])
@@ -436,16 +598,13 @@ class CatalystDocsDB:
                 "to point to your local Bxxdoc directory (or optional SMB/HTTP prefix)."
             )
 
-        if include_images:
-            raw_imgs = json.loads(row_dict.get("images_json") or "[]")
+        if resolved_include_images and view_mode not in ("toc", "warnings"):
             result["images"] = [_attach_target(rel_img) for rel_img in raw_imgs]
 
-        raw_linked_docs = json.loads(row_dict.get("linked_docs_json") or "[]")
-        if raw_linked_docs:
+        if raw_linked_docs and view_mode not in ("toc", "warnings"):
             result["linked_docs"] = raw_linked_docs
 
-        raw_linked_files = json.loads(row_dict.get("linked_files_json") or "[]")
-        if raw_linked_files:
+        if raw_linked_files and view_mode not in ("toc", "warnings"):
             resolved_files = []
             for rf in raw_linked_files:
                 item = _attach_target(rf)
@@ -546,6 +705,15 @@ class CatalystDocsDB:
 
         cur = self.conn.cursor()
         nls_rows: List[sqlite3.Row] = []
+        total_nls_avail = 0
+
+        def _exec_nls(select_sql: str, count_sql: str, q_params: List[Any], lim: int) -> Tuple[List[sqlite3.Row], int]:
+            cur.execute(select_sql, q_params + [lim])
+            fetched = cur.fetchall()
+            if len(fetched) < lim:
+                return fetched, len(fetched)
+            cur.execute(count_sql, q_params)
+            return fetched, int(cur.fetchone()[0])
 
         scope_clause = ""
         if scope_norm == "options":
@@ -562,18 +730,13 @@ class CatalystDocsDB:
             params_nf: List[Any] = [f"%{nf}%"]
             if scope_clause:
                 where_nf.append(scope_clause.replace("c.", ""))
-            params_nf.append(clamped)
-            cur.execute(
-                f"""
-                SELECT file_stem, nls_key, text, is_option_file, entry_kind
-                FROM catnls_entries
-                WHERE {' AND '.join(where_nf)}
-                ORDER BY id ASC
-                LIMIT ?
-                """,
+            where_nf_sql = " AND ".join(where_nf)
+            nls_rows, total_nls_avail = _exec_nls(
+                f"SELECT file_stem, nls_key, text, is_option_file, entry_kind FROM catnls_entries WHERE {where_nf_sql} ORDER BY id ASC LIMIT ?",
+                f"SELECT COUNT(*) FROM catnls_entries WHERE {where_nf_sql}",
                 params_nf,
+                clamped,
             )
-            nls_rows = cur.fetchall()
         elif q:
             fts_q = _format_fts_tokens(q, joiner=" AND ")
             if fts_q:
@@ -584,30 +747,36 @@ class CatalystDocsDB:
                     params.append(f"%{nf}%")
                 if scope_clause:
                     where.append(scope_clause)
-                params.append(clamped)
+                where_sql = " AND ".join(where)
+                count_sql_fts = f"SELECT COUNT(*) FROM catnls_fts JOIN catnls_entries c ON c.id = catnls_fts.rowid WHERE {where_sql}"
                 if scope_norm == "accelerators":
                     sql = f"""
                         SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
-                        WHERE {' AND '.join(where)}
+                        WHERE {where_sql}
                         ORDER BY CASE WHEN LOWER(c.text) = LOWER(?) THEN 0 ELSE 1 END, score ASC
                         LIMIT ?
                     """
-                    cur.execute(sql, params[:-1] + [q, params[-1]])
+                    cur.execute(sql, params + [q, clamped])
+                    nls_rows = cur.fetchall()
+                    if len(nls_rows) < clamped:
+                        total_nls_avail = len(nls_rows)
+                    else:
+                        cur.execute(count_sql_fts, params)
+                        total_nls_avail = int(cur.fetchone()[0])
                 else:
                     sql = f"""
                         SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
-                        WHERE {' AND '.join(where)}
+                        WHERE {where_sql}
                         ORDER BY score ASC
                         LIMIT ?
                     """
-                    cur.execute(sql, params)
-                nls_rows = cur.fetchall()
+                    nls_rows, total_nls_avail = _exec_nls(sql, count_sql_fts, params, clamped)
 
                 if not nls_rows:
                     camel_q = _split_camel_case(q)
@@ -615,24 +784,33 @@ class CatalystDocsDB:
                         fts_camel = _format_fts_tokens(camel_q, joiner=" AND ")
                         if fts_camel and fts_camel != fts_q:
                             camel_params = [fts_camel] + params[1:]
-                            cur.execute(sql, camel_params)
-                            nls_rows = cur.fetchall()
+                            if scope_norm == "accelerators":
+                                cur.execute(sql, camel_params + [q, clamped])
+                                nls_rows = cur.fetchall()
+                                total_nls_avail = len(nls_rows)
+                                if len(nls_rows) >= clamped:
+                                    cur.execute(count_sql_fts, camel_params)
+                                    total_nls_avail = int(cur.fetchone()[0])
+                            else:
+                                nls_rows, total_nls_avail = _exec_nls(sql, count_sql_fts, camel_params, clamped)
 
                 if not nls_rows and scope_norm == "all" and options_only:
                     where_relaxed = [w for w in where if w != "c.is_option_file = 1"]
-                    cur.execute(
+                    where_rel_sql = " AND ".join(where_relaxed)
+                    nls_rows, total_nls_avail = _exec_nls(
                         f"""
                         SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
-                        WHERE {' AND '.join(where_relaxed)}
+                        WHERE {where_rel_sql}
                         ORDER BY score ASC
                         LIMIT ?
                         """,
+                        f"SELECT COUNT(*) FROM catnls_fts JOIN catnls_entries c ON c.id = catnls_fts.rowid WHERE {where_rel_sql}",
                         params,
+                        clamped,
                     )
-                    nls_rows = cur.fetchall()
 
                 if not nls_rows and scope_norm == "accelerators":
                     where_like = ["(LOWER(c.text) LIKE LOWER(?) OR LOWER(c.nls_key) LIKE LOWER(?))"]
@@ -641,24 +819,19 @@ class CatalystDocsDB:
                         where_like.append("LOWER(c.file_stem) LIKE LOWER(?)")
                         like_params.append(f"%{nf}%")
                     where_like.append("c.entry_kind = 'accelerator'")
-                    like_params.append(clamped)
-                    cur.execute(
-                        f"""
-                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind
-                        FROM catnls_entries c
-                        WHERE {' AND '.join(where_like)}
-                        ORDER BY c.id ASC
-                        LIMIT ?
-                        """,
+                    where_like_sql = " AND ".join(where_like)
+                    nls_rows, total_nls_avail = _exec_nls(
+                        f"SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind FROM catnls_entries c WHERE {where_like_sql} ORDER BY c.id ASC LIMIT ?",
+                        f"SELECT COUNT(*) FROM catnls_entries c WHERE {where_like_sql}",
                         like_params,
+                        clamped,
                     )
-                    nls_rows = cur.fetchall()
 
                 if not nls_rows and scope_norm in ("all", "options"):
                     for alt_q in expand_bilingual_queries(q):
                         alt_fts = _format_fts_tokens(alt_q, joiner=" OR ")
                         if alt_fts:
-                            cur.execute(
+                            nls_rows, total_nls_avail = _exec_nls(
                                 """
                                 SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
                                        bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
@@ -668,9 +841,10 @@ class CatalystDocsDB:
                                 ORDER BY score ASC
                                 LIMIT ?
                                 """,
-                                (alt_fts, clamped),
+                                "SELECT COUNT(*) FROM catnls_fts WHERE catnls_fts MATCH ?",
+                                [alt_fts],
+                                clamped,
                             )
-                            nls_rows = cur.fetchall()
                             if nls_rows:
                                 break
 
@@ -695,6 +869,8 @@ class CatalystDocsDB:
             "scope": scope_norm,
             "nls_file_filter": nf or None,
             "total_nls_matches": len(nls_rows),
+            "total_nls_available": total_nls_avail,
+            "has_more": total_nls_avail > len(nls_rows),
             "nls_entries": [
                 {
                     "file_stem": r["file_stem"],
@@ -722,18 +898,23 @@ class CatalystDocsDB:
         ext: str = "",
         module: str = "",
         source: str = "all",
+        sample_id: str = "",
         include_content: bool = False,
         include_binary: bool = True,
         max_chars: int = 6000,
+        start_line: int = 0,
+        end_line: int = 0,
         limit: int = 10,
     ) -> Dict[str, Any]:
         """
         Search official CATIA V5 sample files (both text and binary CAD models).
+        Supports targeted single-sample lookup via sample_id and line-range slicing (start_line/end_line).
         Returns portable rel_path plus dynamically resolved abs_path from CATALYST_DOC_ROOT / CATALYST_INSTALL_ROOT.
         """
         meta = self.get_meta()
         clamped = max(1, min(limit, 30))
         q = (query or "").strip()
+        target_sample = (sample_id or "").strip().replace("\\", "/")
         ext_norm = (ext or "").strip().lower()
         if ext_norm and not ext_norm.startswith("."):
             ext_norm = f".{ext_norm}"
@@ -745,13 +926,20 @@ class CatalystDocsDB:
         where: List[str] = []
         params: List[Any] = []
 
-        if q:
+        if target_sample:
+            where.append("(s.sample_id = ? COLLATE NOCASE OR s.rel_path = ? COLLATE NOCASE)")
+            params.extend([target_sample, target_sample])
+            if not include_content:
+                include_content = True
+        elif q:
             fts_q = _format_fts_tokens(q, joiner=" AND ")
             if not fts_q:
                 return {
                     "catia_release": meta.get("catia_release", "unknown"),
                     "query": q,
                     "total_matches": 0,
+                    "total_available": 0,
+                    "has_more": False,
                     "results": [],
                 }
             where.append("doc_samples_fts MATCH ?")
@@ -769,22 +957,28 @@ class CatalystDocsDB:
         if has_is_binary and not include_binary:
             where.append("s.is_binary = 0")
 
-        params.append(clamped)
-        if q:
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        if q and not target_sample:
             sql = f"""
                 SELECT s.*, bm25(doc_samples_fts, 4.0, 10.0, 6.0, 1.0) AS score
                 FROM doc_samples_fts
                 JOIN doc_samples s ON s.id = doc_samples_fts.rowid
-                WHERE {' AND '.join(where)}
+                {where_sql}
                 ORDER BY score ASC
                 LIMIT ?
             """
+            count_sql = f"SELECT COUNT(*) FROM doc_samples_fts JOIN doc_samples s ON s.id = doc_samples_fts.rowid {where_sql}"
         else:
-            where_clause = f"WHERE {' AND '.join(where)}" if where else ""
-            sql = f"SELECT s.* FROM doc_samples s {where_clause} ORDER BY s.sample_id ASC LIMIT ?"
+            sql = f"SELECT s.* FROM doc_samples s {where_sql} ORDER BY s.sample_id ASC LIMIT ?"
+            count_sql = f"SELECT COUNT(*) FROM doc_samples s {where_sql}"
 
-        cur.execute(sql, params)
+        cur.execute(sql, params + [clamped])
         rows = cur.fetchall()
+        if len(rows) < clamped:
+            total_avail = len(rows)
+        else:
+            cur.execute(count_sql, params)
+            total_avail = int(cur.fetchone()[0])
 
         doc_root_loc = resolve_runtime_doc_root(meta)
         install_root_loc = resolve_runtime_install_root(meta)
@@ -818,13 +1012,21 @@ class CatalystDocsDB:
                     had_unreachable = True
 
             if not is_bin:
+                raw_content = rd.get("content") or ""
+                content_lines = raw_content.splitlines()
+                item["total_lines"] = len(content_lines)
+                item["total_chars"] = len(raw_content)
                 if include_content:
-                    content = rd.get("content") or ""
+                    content = raw_content
+                    if start_line > 0 or end_line > 0:
+                        s_idx = max(0, start_line - 1) if start_line > 0 else 0
+                        e_idx = end_line if end_line > 0 else len(content_lines)
+                        content = "\n".join(content_lines[s_idx:e_idx])
                     if max_chars > 0 and len(content) > max_chars:
                         content = f"{content[:max_chars]}\n... [truncated {len(content) - max_chars} chars]"
                     item["content"] = content
                 else:
-                    preview = (rd.get("content") or "").splitlines()[:5]
+                    preview = content_lines[:5]
                     item["preview"] = "\n".join(preview)[:300]
             results.append(item)
 
@@ -834,8 +1036,10 @@ class CatalystDocsDB:
             "doc_root_scheme": doc_scheme,
             "install_root_resolved": str(install_root_loc) if install_root_loc else None,
             "install_root_scheme": install_scheme,
-            "query": q,
+            "query": target_sample or q,
             "total_matches": len(results),
+            "total_available": total_avail,
+            "has_more": total_avail > len(results),
             "results": results,
         }
         if not doc_root_loc and not install_root_loc:
@@ -886,22 +1090,41 @@ class CatalystDocsDB:
         doc_root_loc = resolve_runtime_doc_root(meta)
         install_root_loc = resolve_runtime_install_root(meta)
 
-        # 1. Fetch sample links
+        # 1. Fetch sample links + true count
+        s_lim = max(1, max_samples)
         if canon_member:
             cur.execute(
                 "SELECT ref_id, rel_path, title, line_no, code_snippet FROM doc_api_links "
                 "WHERE interface_name = ? COLLATE NOCASE AND member_name = ? COLLATE NOCASE AND target_type = 'sample' "
                 "ORDER BY line_no LIMIT ?",
-                (canon_iface, canon_member, max(1, max_samples)),
+                (canon_iface, canon_member, s_lim),
             )
+            sample_rows = cur.fetchall()
+            if len(sample_rows) < s_lim:
+                total_samples = len(sample_rows)
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM doc_api_links "
+                    "WHERE interface_name = ? COLLATE NOCASE AND member_name = ? COLLATE NOCASE AND target_type = 'sample'",
+                    (canon_iface, canon_member),
+                )
+                total_samples = int(cur.fetchone()[0])
         else:
             cur.execute(
                 "SELECT ref_id, rel_path, title, line_no, code_snippet FROM doc_api_links "
                 "WHERE interface_name = ? COLLATE NOCASE AND target_type = 'sample' "
                 "ORDER BY member_name, line_no LIMIT ?",
-                (canon_iface, max(1, max_samples)),
+                (canon_iface, s_lim),
             )
-        sample_rows = cur.fetchall()
+            sample_rows = cur.fetchall()
+            if len(sample_rows) < s_lim:
+                total_samples = len(sample_rows)
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM doc_api_links WHERE interface_name = ? COLLATE NOCASE AND target_type = 'sample'",
+                    (canon_iface,),
+                )
+                total_samples = int(cur.fetchone()[0])
 
         linked_samples = []
         for row in sample_rows:
@@ -924,22 +1147,41 @@ class CatalystDocsDB:
                     entry.update(resolved_fields)
             linked_samples.append(entry)
 
-        # 2. Fetch doc links
+        # 2. Fetch doc links + true count
+        d_lim = max(1, max_docs)
         if canon_member:
             cur.execute(
                 "SELECT ref_id, rel_path, title, line_no, code_snippet, official_note FROM doc_api_links "
                 "WHERE interface_name = ? COLLATE NOCASE AND member_name = ? COLLATE NOCASE AND target_type = 'doc' "
                 "ORDER BY line_no LIMIT ?",
-                (canon_iface, canon_member, max(1, max_docs)),
+                (canon_iface, canon_member, d_lim),
             )
+            doc_rows = cur.fetchall()
+            if len(doc_rows) < d_lim:
+                total_docs = len(doc_rows)
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM doc_api_links "
+                    "WHERE interface_name = ? COLLATE NOCASE AND member_name = ? COLLATE NOCASE AND target_type = 'doc'",
+                    (canon_iface, canon_member),
+                )
+                total_docs = int(cur.fetchone()[0])
         else:
             cur.execute(
                 "SELECT ref_id, rel_path, title, line_no, code_snippet, official_note FROM doc_api_links "
                 "WHERE interface_name = ? COLLATE NOCASE AND target_type = 'doc' "
                 "ORDER BY member_name, line_no LIMIT ?",
-                (canon_iface, max(1, max_docs)),
+                (canon_iface, d_lim),
             )
-        doc_rows = cur.fetchall()
+            doc_rows = cur.fetchall()
+            if len(doc_rows) < d_lim:
+                total_docs = len(doc_rows)
+            else:
+                cur.execute(
+                    "SELECT COUNT(*) FROM doc_api_links WHERE interface_name = ? COLLATE NOCASE AND target_type = 'doc'",
+                    (canon_iface,),
+                )
+                total_docs = int(cur.fetchone()[0])
 
         linked_docs = []
         for row in doc_rows:
@@ -956,7 +1198,7 @@ class CatalystDocsDB:
             if rel_path and rel_path != ref_id:
                 entry["rel_path"] = rel_path
             if official_note:
-                if len(official_note) > 120:
+                if not canon_member and len(official_note) > 120:
                     official_note = official_note[:120].rsplit(" ", 1)[0] + "..."
                 entry["official_note"] = official_note
             if doc_root_loc:
@@ -967,6 +1209,8 @@ class CatalystDocsDB:
 
         return {
             "linked_official_docs": linked_docs,
+            "total_linked_docs": total_docs,
             "linked_sample_scripts": linked_samples,
+            "total_linked_samples": total_samples,
         }
 

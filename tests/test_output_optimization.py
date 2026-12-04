@@ -166,15 +166,21 @@ def test_configurable_output_format_modes_and_env_override(monkeypatch):
     assert bad_data["isError"] is True
     assert "Unsupported output_format" in bad_data["error"]
 
-    # Reset env to default and verify all core card tools return multi-line Markdown cards
+    # Reset env to default and verify directory TOC + index drill-down cards
     monkeypatch.delenv("CATALYST_OUTPUT_FORMAT", raising=False)
-    uc_card = mcp_server.get_catia_usecases(interface="Product", source="community")
-    assert uc_card.startswith("# Usecases: Product")
-    assert "```" in uc_card
+    uc_toc = mcp_server.get_catia_usecases(interface="Product", source="community")
+    assert uc_toc.startswith("# Usecases: Product")
+    assert "## Directory" in uc_toc
+    uc_single = mcp_server.get_catia_usecases(interface="Product", source="community", index="1")
+    assert uc_single.startswith("# Usecases: Product")
+    assert "```" in uc_single
 
-    rec_card = mcp_server.search_catia_recipes(query="export step")
-    assert rec_card.startswith('# Recipes: "export step"')
-    assert "```" in rec_card
+    rec_toc = mcp_server.search_catia_recipes(query="export step")
+    assert rec_toc.startswith('# Recipes: "export step"')
+    assert "## Directory" in rec_toc
+    rec_single = mcp_server.search_catia_recipes(query="export step", index="1")
+    assert rec_single.startswith('# Recipes: "export step"')
+    assert "```" in rec_single
 
     syn_card = mcp_server.get_catia_search_syntax(workbench="PartDesign")
     assert syn_card.startswith("# Search Syntax: PartDesign")
@@ -254,13 +260,52 @@ def test_docs_settings_samples_card_renderers_and_real_budget():
     assert samples_card.startswith('# Samples Search: "Lines1"')
     assert "`cfysm_C2/samples/Lines1.CATPart`" in samples_card
 
-    # If local catalyst_docs.db exists, verify 3-mode output & card < compact_json budget on real page
+    # If local catalyst_docs.db exists, verify TOC distillation, 100% section drill-down, and 3-mode outputs
     docs_path = resolve_docs_db_path()
     if docs_path and docs_path.exists():
-        card_out = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", max_chars=2000)
+        toc_card = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm")
+        assert toc_card.startswith("# Creating Lines")
+        assert "## Contents" in toc_card
+        assert 'section="#N"' in toc_card
+
+        sec_card = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", section="#3")
+        assert sec_card.startswith("# Creating Lines")
+        assert "Point-Point" in sec_card
+        assert "Page Assets: Images(" in sec_card
+        assert len(toc_card) + len(sec_card) < 4000
+
+        warn_card = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", view="warnings")
+        assert "Warnings (" in warn_card
+
         pretty_out = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", max_chars=2000, output_format="json")
         compact_out = mcp_server.get_catia_doc_page(doc_id="cfyug_C2/cfyugline3D.htm", max_chars=2000, output_format="compact_json")
-        assert card_out.startswith("# Creating Lines")
         assert "\n" in pretty_out and json.loads(pretty_out)["doc_id"] == "cfyug_C2/cfyugline3D.htm"
         assert "\n" not in compact_out and json.loads(compact_out)["doc_id"] == "cfyug_C2/cfyugline3D.htm"
-        assert len(card_out) < len(compact_out)
+        assert "card_include_assets" not in pretty_out
+
+
+def test_lossless_member_drilldown_and_zero_silent_loss():
+    from src.mcp import server as mcp_server
+
+    # 1. Single-member interface lookup returns 100% untruncated description, returns_desc, and SafeArray notes
+    dir_card = mcp_server.get_catia_interface("Pad", member_name="GetDirection", include_usecases=False)
+    assert "The array must be previously initialized" in dir_card
+    assert "Returns: ioDirection The direction coordinates" in dir_card
+    assert "SafeArray:" in dir_card
+
+    # 2. Interface overview hides long code blocks into Examples TOC and signals drill-down
+    pad_overview = mcp_server.get_catia_interface("Pad", from_interface="Application")
+    assert "get_catia_usecases" in pad_overview
+    assert "Drill-down:" in pad_overview
+
+    # 3. Search tools expose true total_available and has_more when capped by limit
+    api_limited = json.loads(mcp_server.search_catia_api(query="Pad", limit=2, output_format="json"))
+    assert api_limited["total_matches"] == 2
+    assert api_limited["total_available"] > 2
+    assert api_limited["has_more"] is True
+    api_card_limited = mcp_server.search_catia_api(query="Pad", limit=2)
+    assert "2/" in api_card_limited and "has more" in api_card_limited
+
+    # 4. Enum full detail disables 140-char truncation
+    enum_card = mcp_server.get_catia_enum(name="CatHoleType", detail="full")
+    assert "Some enum descriptions truncated" not in enum_card

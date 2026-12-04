@@ -31,6 +31,7 @@ from src.engine.formatter import (
     format_search_settings_card,
     format_search_syntax_card,
     format_usecases_card,
+    resolve_output_format,
 )
 
 try:
@@ -178,8 +179,12 @@ def get_catia_interface(
                 )
                 if linkages.get("linked_official_docs"):
                     res["linked_official_docs"] = linkages["linked_official_docs"]
+                if "total_linked_docs" in linkages:
+                    res["total_linked_docs"] = linkages["total_linked_docs"]
                 if linkages.get("linked_sample_scripts"):
                     res["linked_sample_scripts"] = linkages["linked_sample_scripts"]
+                if "total_linked_samples" in linkages:
+                    res["total_linked_samples"] = linkages["total_linked_samples"]
             except Exception as le:
                 logger.debug(f"Failed to enrich interface with docs linkages: {le}")
 
@@ -198,12 +203,15 @@ def get_catia_usecases(
     member_name: str = "",
     source: str = "all",
     query: str = "",
+    detail: str = "auto",
+    index: str = "",
     limit: int = 5,
     output_format: str = "",
 ) -> str:
     """
     Retrieve code examples and practical recipes for a CATIA V5 Interface, method, or scenario intent.
-    Supports dual-track sources (Official tutorials and Curated Community Recipes).
+    Supports progressive disclosure: 'auto' returns a compact directory TOC when >=2 hits match,
+    then pass index='N' (or '1,2') or detail='full' for 100% full code.
     
     Args:
         interface: Name of the interface (e.g., 'VisPropertySet', 'Selection', 'Pad', 'Product')
@@ -213,6 +221,8 @@ def get_catia_usecases(
         member_name: Alias for member
         source: Filter by source: 'all' (default: official first, then community), 'official', or 'community'
         query: Optional intent or scenario keywords (e.g., 'export step', 'bounding box')
+        detail: Granularity: 'auto' (directory TOC if >=2 hits, full code if 1 or index set), 'toc', or 'full'
+        index: Optional 1-based index selector (e.g., '2' or '1,3') to fetch 100% full code for chosen entries
         limit: Max examples to return (default: 5)
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
@@ -221,24 +231,31 @@ def get_catia_usecases(
         target_mbr = (member or member_name).strip()
         target_src = (source or "all").strip().lower()
         target_q = query.strip()
+        idx_spec = (index or "").strip()
+        detail_norm = (detail or "auto").strip().lower()
 
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
 
         if not target_if and target_q:
-            # If no interface name provided, search recipes across entire DB by intent query
-            results = db.search_recipes(query=target_q, source=target_src, limit=limit)
+            meta_res = db.search_recipes_with_meta(query=target_q, source=target_src, limit=limit)
         elif target_if:
-            results = db.get_usecases(
+            meta_res = db.get_usecases_with_meta(
                 target_if,
                 member=target_mbr if target_mbr else None,
                 source=target_src,
                 query=target_q if target_q else None,
-                limit=limit
+                limit=limit,
             )
         else:
             return _tool_error("Missing parameters. Please provide 'interface' or scenario 'query'.", output_format)
+
+        results = meta_res["items"]
+        if idx_spec:
+            results = db.slice_entries_by_index(results, idx_spec)
+            if detail_norm == "auto":
+                detail_norm = "full"
 
         if not results:
             desc = f"{target_if}.{target_mbr}" if (target_if and target_mbr) else (target_if or target_q)
@@ -248,6 +265,8 @@ def get_catia_usecases(
                     "member": target_mbr,
                     "source_filter": target_src,
                     "total_examples": 0,
+                    "total_available": meta_res["total_available"],
+                    "has_more": False,
                     "message": f"No code examples found for '{desc}'."
                 },
                 output_format=output_format,
@@ -259,8 +278,12 @@ def get_catia_usecases(
                 "interface": target_if,
                 "member": target_mbr,
                 "source_filter": target_src,
+                "detail_mode": detail_norm,
+                "index_filter": idx_spec or None,
                 "total_examples": len(results),
-                "usecases": results
+                "total_available": meta_res["total_available"],
+                "has_more": meta_res["has_more"],
+                "usecases": results,
             },
             output_format=output_format,
             card_renderer=format_usecases_card,
@@ -276,18 +299,22 @@ def search_catia_recipes(
     keyword: str = "",
     workbench: str = "",
     source: str = "all",
+    detail: str = "auto",
+    index: str = "",
     limit: int = 5,
     output_format: str = "",
 ) -> str:
     """
     Search practical industrial recipes and implementation patterns across CATIA workbenches by natural language intent.
-    Ideal for finding end-to-end Python win32com scripts (e.g. batch export STEP, extract BOM, title block update).
+    In 'card' mode with detail='auto', returns a lightweight TOC when >=2 recipes match; pass index='N' or detail='full' for 100% code.
     
     Args:
         query: Intent or scenario keywords (e.g., 'export step', 'bounding box', 'bom mass', 'title block')
         keyword: Alias for query
         workbench: Optional workbench filter ('Assembly', 'PartDesign', 'Drafting', 'GenerativeShapeDesign')
         source: Filter by 'all', 'official', or 'community' (default: 'all')
+        detail: Granularity: 'auto' (directory TOC if >=2 hits, full code if 1 or index set), 'toc', or 'full'
+        index: Optional 1-based index selector (e.g., '2' or '1,3') to fetch 100% full code for chosen entries
         limit: Maximum recipes to return (default: 5)
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
@@ -301,25 +328,36 @@ def search_catia_recipes(
 
         target_wb = workbench.strip() if workbench else None
         target_src = (source or "all").strip().lower()
+        idx_spec = (index or "").strip()
+        detail_norm = (detail or "auto").strip().lower()
 
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
 
-        results = db.search_recipes(
+        meta_res = db.search_recipes_with_meta(
             query=search_query,
             workbench=target_wb,
             source=target_src,
-            limit=limit
+            limit=limit,
         )
+        results = meta_res["items"]
+        if idx_spec:
+            results = db.slice_entries_by_index(results, idx_spec)
+            if detail_norm == "auto":
+                detail_norm = "full"
 
         return format_mcp_output(
             {
                 "query": search_query,
                 "workbench_filter": target_wb,
                 "source_filter": target_src,
+                "detail_mode": detail_norm,
+                "index_filter": idx_spec or None,
                 "total_matches": len(results),
-                "recipes": results
+                "total_available": meta_res["total_available"],
+                "has_more": meta_res["has_more"],
+                "recipes": results,
             },
             output_format=output_format,
             card_renderer=format_recipes_card,
@@ -403,7 +441,8 @@ def search_catia_api(
         if not db:
             return _core_db_missing_error(output_format)
 
-        results = db.search(search_query, item_type=filter_type, limit=limit, detail=detail)
+        search_meta = db.search_with_meta(search_query, item_type=filter_type, limit=limit, detail=detail)
+        results = search_meta["results"]
         
         # If searching for property/method or single member query, check host interface aggregation
         reverse_hosts = None
@@ -416,6 +455,8 @@ def search_catia_api(
             "query": search_query,
             "filter_type": filter_type,
             "total_matches": len(results),
+            "total_available": search_meta["total_available"],
+            "has_more": search_meta["has_more"],
             "results": results
         }
         if reverse_hosts:
@@ -476,6 +517,7 @@ def get_catia_enum(
     value: Optional[Union[int, str]] = None,
     member_name: str = "",
     member: str = "",
+    detail: str = "auto",
     output_format: str = "",
 ) -> str:
     """
@@ -489,6 +531,7 @@ def get_catia_enum(
         value: Numeric index/value to reverse-lookup (e.g., 0, 1)
         member_name: Exact enum member name to reverse-lookup (e.g., 'catProductMade')
         member: Alias for member_name
+        detail: Granularity: 'auto' (compact overview, full matched value) or 'full' (no value description truncation)
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
@@ -510,6 +553,7 @@ def get_catia_enum(
             query_desc = target_name or target_member or f"value={value}"
             return _tool_error(f"Enum '{query_desc}' not found.", output_format)
 
+        res["detail_mode"] = (detail or "auto").strip().lower()
         return format_mcp_output(res, output_format=output_format, card_renderer=format_enum_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_enum: {e}")
@@ -577,20 +621,23 @@ def search_catia_docs(
 def get_catia_doc_page(
     doc_id: str = "",
     section: str = "",
-    include_images: bool = True,
+    view: str = "auto",
+    include_images: Optional[bool] = None,
     max_chars: int = 12000,
     start_line: int = 0,
     end_line: int = 0,
     output_format: str = "",
 ) -> str:
     """
-    Retrieve the cleaned text, official warnings, options anchors, and embedded screenshot paths
-    for a specific CATIA V5 offline documentation page.
+    Retrieve a CATIA V5 offline documentation page with progressive TOC distillation and 100% section slicing.
+    In 'card' mode, view='auto' returns a distilled TOC for long multi-section pages (>2500 chars);
+    then pass section='#N' or section='Heading' for 100% text of that section, or view='warnings'/'assets'/'full'.
 
     Args:
         doc_id: Page ID from search_catia_docs (e.g., 'cceug_C2/cceugbt0102.htm' or 'bascuctg0000.htm')
-        section: Optional heading substring to slice only a specific section and save tokens
-        include_images: Include relative and resolved local absolute paths of content screenshots (default True)
+        section: Section index ('#3') or heading substring to extract 100% of a specific section
+        view: View mode: 'auto' (default), 'toc' (outline + counts), 'full', 'warnings', or 'assets'
+        include_images: Include screenshot paths (defaults to True for full/assets, False for section slice)
         max_chars: Maximum characters of body_text to return (default 12000)
         start_line: Optional 1-based start line for slicing long script/source pages
         end_line: Optional 1-based end line for slicing long script/source pages
@@ -600,19 +647,31 @@ def get_catia_doc_page(
         target = (doc_id or "").strip()
         if not target:
             return _tool_error("Missing doc_id.", output_format)
+        try:
+            resolved_fmt = resolve_output_format(output_format)
+        except ValueError:
+            resolved_fmt = "card"
+
+        effective_view = (view or "auto").strip().lower()
+        if resolved_fmt in ("json", "compact_json") and effective_view == "auto" and not (section or start_line or end_line):
+            effective_view = "full"
+
         docs_db = get_docs_db()
         if not docs_db:
             return _docs_missing_error(output_format)
         res = docs_db.get_doc_page(
             doc_id=target,
             section=section,
+            view=effective_view,
             include_images=include_images,
             max_chars=max_chars,
             start_line=start_line,
             end_line=end_line,
         )
-        if not res:
+        if res is None:
             return _tool_error(f"Documentation page '{target}' not found.", output_format)
+        if resolved_fmt == "card" and include_images is True:
+            res["card_include_assets"] = True
         return format_mcp_output(res, output_format=output_format, card_renderer=format_doc_page_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_doc_page: {e}")
@@ -671,25 +730,31 @@ def search_catia_samples(
     ext: str = "",
     module: str = "",
     source: str = "all",
+    sample_id: str = "",
     include_content: bool = False,
     include_binary: bool = True,
     max_chars: int = 6000,
+    start_line: int = 0,
+    end_line: int = 0,
     limit: int = 10,
     output_format: str = "",
 ) -> str:
     """
     Search official CATIA V5 sample files — both plain-text (.csv, .CATScript, .txt, .xml)
     and binary CAD/Excel samples (.CATPart, .CATProduct, .catalog, .cgr, .xls).
-    Stores portable relative paths and resolves machine-local abs_path from CATALYST_DOC_ROOT / CATALYST_INSTALL_ROOT.
+    Pass sample_id (with optional start_line/end_line) for targeted 100% file extraction.
 
     Args:
         query: Keywords matching filename, module, path, or text sample content (e.g., 'BatchCatalog', 'PktRod', 'FHC_M03')
         ext: Optional extension filter (e.g., '.csv', '.catscript', '.catpart', '.catalog')
         module: Optional module directory filter (e.g., 'cceug_C2', 'cfyugpkt_C2')
         source: Source scope: 'all' (default), 'doc_samples', or 'startup' (win_b64/startup/)
+        sample_id: Optional sample_id or rel_path for targeted 100% content retrieval (auto-enables include_content)
         include_content: Return full text content for non-binary samples (default False)
         include_binary: Include binary CAD/Excel samples indexed by relative path (default True)
         max_chars: Max characters per text sample when include_content=True (default 6000)
+        start_line: Optional 1-based start line for slicing long sample files
+        end_line: Optional 1-based end line for slicing long sample files
         limit: Max samples to return (default 10, max 30)
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
@@ -702,9 +767,12 @@ def search_catia_samples(
             ext=ext,
             module=module,
             source=source,
+            sample_id=sample_id,
             include_content=include_content,
             include_binary=include_binary,
             max_chars=max_chars,
+            start_line=start_line,
+            end_line=end_line,
             limit=limit,
         )
         return format_mcp_output(res, output_format=output_format, card_renderer=format_search_samples_card)

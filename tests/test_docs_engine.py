@@ -313,3 +313,84 @@ def test_docs_parser_structured_markdown_tables_and_lists(tmp_path: Path):
     assert "| :--- | :--- |" in body
     assert "| Height | Double |" in body
     assert "Points must already exist on support." in parsed["warnings"]
+
+
+def test_doc_toc_ambiguous_sections_and_sample_drilldown():
+    from src.engine.docs_db import _extract_sections_toc, _slice_doc_section
+    from src.engine.formatter import format_doc_page_card, format_search_samples_card
+
+    body = (
+        "# Main Guide\n\nIntro paragraph explaining the guide.\n\n"
+        "## Overview\n\nDetails here.\n\n"
+        "### Note\n\nFirst note content.\n\n"
+        "```python\n# not a markdown heading\nx = 1\n```\n\n"
+        "## Advanced\n\nMore details.\n\n"
+        "### Note\n\nSecond note content.\n"
+    )
+    toc = _extract_sections_toc(body)
+    assert [s["title"] for s in toc] == ["Main Guide", "Overview", "Note", "Advanced", "Note"]
+    assert all("not a markdown heading" not in s["title"] for s in toc)
+
+    sliced_amb, matched_amb, amb_list, _ = _slice_doc_section(body, toc, "Note")
+    assert matched_amb is True
+    assert "First note content." in sliced_amb
+    assert len(amb_list) == 2
+    assert [a["index"] for a in amb_list] == [3, 5]
+
+    sliced_exact, matched_exact, amb_exact, sel = _slice_doc_section(body, toc, "#5")
+    assert matched_exact is True
+    assert amb_exact == []
+    assert sel["index"] == 5
+    assert "Second note content." in sliced_exact
+
+    toc_card = format_doc_page_card({
+        "doc_id": "mod/guide.htm",
+        "title": "Main Guide",
+        "catia_release": "B27",
+        "view_mode": "toc",
+        "body_chars": 4200,
+        "body_lines": 90,
+        "lead_summary": "Intro paragraph explaining the guide.",
+        "sections_toc": toc,
+        "warnings": "Warn A.\nWarn B.\nWarn C.",
+        "images_count": 5,
+        "linked_docs_count": 1,
+        "linked_files_count": 2,
+    })
+    assert "## Contents" in toc_card
+    assert "1. Main Guide" in toc_card
+    assert 'Warnings: 3 items -> pass `view="warnings"`' in toc_card
+    assert 'Assets: Images(5), Linked Docs(1), Linked Files(2) -> pass `view="assets"`' in toc_card
+
+    amb_card = format_doc_page_card({
+        "doc_id": "mod/guide.htm",
+        "title": "Main Guide",
+        "view_mode": "section",
+        "section_filter": "Note",
+        "section_matched": True,
+        "selected_section": amb_list[0],
+        "section_ambiguous_matches": amb_list,
+        "body_text": sliced_amb,
+    })
+    assert "Ambiguous section match (2):" in amb_card
+    assert "#5 Note" in amb_card
+
+    smp_card = format_search_samples_card({
+        "catia_release": "B27",
+        "query": "demo",
+        "total_matches": 2,
+        "total_available": 9,
+        "results": [{
+            "source": "doc_samples",
+            "rel_path": "mod/demo.CATScript",
+            "ext": ".catscript",
+            "size_bytes": 500,
+            "is_binary": False,
+            "total_lines": 25,
+            "total_chars": 500,
+            "preview": "Sub CATMain()\nEnd Sub",
+        }],
+    })
+    assert "2/9 (has more" in smp_card
+    assert "25 lines / 500 chars" in smp_card
+    assert 'sample_id="<rel_path>"' in smp_card

@@ -386,6 +386,8 @@ class CatalystDB:
             "framework": i_row["framework"],
             "description": iface_desc,
             "inheritance_chain": json.loads(i_row["inheritance_chain"]) if i_row["inheritance_chain"] else [],
+            "detail_mode": effective_detail,
+            "member_filter_applied": bool(member_patterns),
             "total_properties": total_props,
             "total_methods": total_methods,
             "total_usecases": total_usecases,
@@ -457,14 +459,26 @@ class CatalystDB:
         if effective_detail == "summary":
             interface_data["properties"] = [{"name": p["name"], "type": p["type"]} for p in raw_props]
             interface_data["methods"] = [{"name": m["name"], "return_type": m["return_type"]} for m in raw_methods]
+            if any(p.get("description") for p in raw_props) or any(
+                m.get("description") or m.get("returns_desc") for m in raw_methods
+            ):
+                interface_data["has_hidden_details"] = True
         elif effective_detail == "compact":
+            hidden_details = False
             for p in raw_props:
                 cp: Dict[str, Any] = {
                     "name": p["name"],
                     "sig": format_member_signature(p, canonical_name, is_property=True),
                 }
-                if include_short_desc and p.get("description"):
-                    cp["description"] = sanitize_doc_text(p["description"], max_chars=110)
+                if p.get("description"):
+                    if include_short_desc:
+                        full_d = sanitize_doc_text(p["description"])
+                        short_d = sanitize_doc_text(p["description"], max_chars=110)
+                        if len(short_d) < len(full_d):
+                            hidden_details = True
+                        cp["description"] = short_d
+                    else:
+                        hidden_details = True
                 interface_data["properties"].append(cp)
 
             for m in raw_methods:
@@ -474,11 +488,26 @@ class CatalystDB:
                 }
                 if isinstance(m.get("python_mapping"), dict) and m["python_mapping"].get("pywin32_call"):
                     cm["py"] = m["python_mapping"]["pywin32_call"]
-                if include_short_desc and m.get("description"):
-                    cm["description"] = sanitize_doc_text(m["description"], max_chars=110)
+                if m.get("description"):
+                    if include_short_desc:
+                        full_d = sanitize_doc_text(m["description"])
+                        short_d = sanitize_doc_text(m["description"], max_chars=110)
+                        if len(short_d) < len(full_d):
+                            hidden_details = True
+                        cm["description"] = short_d
+                    else:
+                        hidden_details = True
+                if m.get("returns_desc") or any((prm.get("description") for prm in m.get("params") or [])):
+                    hidden_details = True
+                if isinstance(m.get("python_mapping"), dict) and (
+                    m["python_mapping"].get("out_parameters") or m["python_mapping"].get("safearray_note")
+                ):
+                    hidden_details = True
                 if m.get("pitfall_warning"):
                     cm["pitfall_warning"] = m["pitfall_warning"]
                 interface_data["methods"].append(cm)
+            if hidden_details:
+                interface_data["has_hidden_details"] = True
         else:
             interface_data["properties"] = raw_props
             interface_data["methods"] = raw_methods
@@ -513,19 +542,23 @@ class CatalystDB:
                     cand_types,
                 )
                 enum_rows = cursor.fetchall()
-                max_inline = len(enum_rows) if member_patterns else 8
+                max_inline = len(enum_rows) if (member_patterns or effective_detail == "full") else 8
                 referenced_enums: Dict[str, str] = {}
                 for erow in enum_rows[:max_inline]:
                     vals = json.loads(erow["values_json"])
                     parts = []
-                    for idx, item in enumerate(vals[:12]):
+                    val_cap = len(vals) if (member_patterns or effective_detail == "full") else 12
+                    for idx, item in enumerate(vals[:val_cap]):
                         v_idx = item.get("value", idx)
                         parts.append(f"{v_idx}={item.get('name', '')}")
-                    if len(vals) > 12:
-                        parts.append(f"...(+{len(vals) - 12})")
+                    if len(vals) > val_cap:
+                        parts.append(f"...(+{len(vals) - val_cap})")
                     referenced_enums[erow["name"]] = ", ".join(parts)
                 if referenced_enums:
                     interface_data["referenced_enums"] = referenced_enums
+                interface_data["total_referenced_enums"] = len(enum_rows)
+                if len(enum_rows) > max_inline:
+                    interface_data["omitted_enums"] = [erow["name"] for erow in enum_rows[max_inline:]]
 
         # 4. Fetch Usecases (if enabled)
         if include_usecases:
@@ -653,6 +686,54 @@ class CatalystDB:
                     break
 
         return results[:limit]
+
+    @staticmethod
+    def _enrich_code_metrics(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        enriched: List[Dict[str, Any]] = []
+        for idx, item in enumerate(entries, 1):
+            copy = dict(item)
+            code = copy.get("code") or ""
+            copy["index"] = idx
+            copy["code_lines"] = len(code.splitlines()) if code else 0
+            copy["code_chars"] = len(code)
+            copy["pitfall_count"] = len(copy.get("pitfalls") or [])
+            enriched.append(copy)
+        return enriched
+
+    @staticmethod
+    def slice_entries_by_index(entries: List[Dict[str, Any]], index_spec: str = "") -> List[Dict[str, Any]]:
+        """Filter enriched entries by 1-based comma-separated indices (e.g. '2' or '1,3')."""
+        spec = (index_spec or "").strip()
+        if not spec:
+            return entries
+        wanted: List[int] = []
+        for tok in spec.split(","):
+            tok = tok.strip().lstrip("#")
+            if tok.isdigit():
+                wanted.append(int(tok))
+        if not wanted:
+            return entries
+        wanted_set = set(wanted)
+        return [item for item in entries if item.get("index") in wanted_set]
+
+    def get_usecases_with_meta(
+        self,
+        interface: str,
+        member: Optional[str] = None,
+        source: str = "all",
+        query: Optional[str] = None,
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """Wrapper around get_usecases returning true total_available and has_more metadata."""
+        probe_limit = max(limit, 50)
+        all_hits = self.get_usecases(interface=interface, member=member, source=source, query=query, limit=probe_limit)
+        total_avail = len(all_hits)
+        sliced = self._enrich_code_metrics(all_hits[:limit])
+        return {
+            "items": sliced,
+            "total_available": total_avail,
+            "has_more": total_avail > len(sliced),
+        }
 
     def _get_community_fts(self) -> tuple[sqlite3.Connection, List[Dict[str, Any]]]:
         """Builds/caches an in-memory FTS5 index over data/recipes/*.json for BM25 ranking."""
@@ -916,6 +997,27 @@ class CatalystDB:
                         if len(merged) >= limit:
                             return merged[:limit]
         return merged[:limit]
+
+    def search_recipes_with_meta(
+        self,
+        query: str,
+        workbench: Optional[str] = None,
+        source: str = "all",
+        limit: int = 5,
+    ) -> Dict[str, Any]:
+        """Wrapper around search_recipes returning true total_available and has_more metadata."""
+        hits = self.search_recipes(query=query, workbench=workbench, source=source, limit=limit)
+        if len(hits) < limit:
+            total_avail = len(hits)
+        else:
+            all_hits = self.search_recipes(query=query, workbench=workbench, source=source, limit=max(limit * 4, 50))
+            total_avail = len(all_hits)
+        enriched = self._enrich_code_metrics(hits)
+        return {
+            "items": enriched,
+            "total_available": total_avail,
+            "has_more": total_avail > len(enriched),
+        }
 
     def get_navigation_path(
         self,
@@ -1300,6 +1402,26 @@ class CatalystDB:
                             return results[:target_limit]
 
         return results[:limit] if limit else results
+
+    def search_with_meta(
+        self,
+        query: str,
+        item_type: Optional[str] = None,
+        limit: int = 20,
+        detail: str = "full",
+    ) -> Dict[str, Any]:
+        """Wrapper around search returning results plus total_available and has_more metadata."""
+        hits = self.search(query=query, item_type=item_type, limit=limit, detail=detail)
+        if not limit or len(hits) < limit:
+            total_avail = len(hits)
+        else:
+            probe = self.search(query=query, item_type=item_type, limit=max(limit * 5, 200), detail="compact")
+            total_avail = len(probe)
+        return {
+            "results": hits,
+            "total_available": total_avail,
+            "has_more": total_avail > len(hits),
+        }
 
     def close(self):
         """Closes the current thread's SQLite database connection."""

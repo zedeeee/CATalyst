@@ -178,10 +178,17 @@ def format_member_signature(member: Dict[str, Any], host_iface: str, *, is_prope
     return f"({p_str}) -> {ret}{decl_bracket}"
 
 
+def _format_match_count(shown: int, total_available: Optional[int]) -> str:
+    if total_available is not None and total_available > shown:
+        return f"{shown}/{total_available} (has more; increase limit or refine query)"
+    return str(shown)
+
+
 def format_interface_card(data: Dict[str, Any]) -> str:
     """
-    Render get_catia_interface payload as an ultra-dense IDL signature card
-    (zero JSON key repetition, saving 80-90% tokens while keeping 100% signature accuracy).
+    Render get_catia_interface payload as a dense IDL signature card.
+    Supports overview TOC mode (folding long examples and hinting drill-down) and
+    100% lossless single-member/full mode (no truncation, full returns/pywin32 notes).
     """
     if data.get("isError"):
         return f"ERROR: {data.get('error', 'Unknown error')}"
@@ -195,8 +202,18 @@ def format_interface_card(data: Dict[str, Any]) -> str:
     header = f"# {name}{fw}" + (f" < {chain_str}" if chain_str else "")
     lines: List[str] = [header]
 
+    props = data.get("properties") or []
+    methods = data.get("methods") or []
+    detail_mode = data.get("detail_mode", "full" if (props and "sig" not in props[0]) else "compact")
+    member_filtered = bool(data.get("member_filter_applied"))
+    total_displayed = len(props) + len(methods)
+    is_lossless = (detail_mode == "full" and not member_filtered) or (member_filtered and total_displayed <= 3)
+
     if data.get("description"):
-        lines.append(f"Desc: {sanitize_doc_text(data['description'], max_chars=240)}")
+        if is_lossless:
+            lines.append(f"Desc: {sanitize_doc_text(data['description'])}")
+        else:
+            lines.append(f"Desc: {sanitize_doc_text(data['description'], max_chars=240)}")
 
     nav = data.get("navigation_path")
     if nav:
@@ -207,8 +224,8 @@ def format_interface_card(data: Dict[str, Any]) -> str:
 
     omitted = data.get("omitted_base_members") or []
     omitted_note = f", omitted base[{','.join(omitted)}]" if omitted else ""
+    has_hidden_notes = bool(data.get("has_hidden_details"))
 
-    props = data.get("properties") or []
     if props:
         lines.append(f"Props({len(props)}/{data.get('total_properties', len(props))}{omitted_note}):")
         for p in props:
@@ -217,12 +234,18 @@ def format_interface_card(data: Dict[str, Any]) -> str:
             else:
                 sig_line = f"  {p['name']}: {format_member_signature(p, name, is_property=True)}"
             if p.get("description"):
-                sig_line += f" — {sanitize_doc_text(p['description'], max_chars=120)}"
+                if is_lossless:
+                    sig_line += f" — {sanitize_doc_text(p['description'])}"
+                else:
+                    raw_d = sanitize_doc_text(p["description"])
+                    short_d = sanitize_doc_text(p["description"], max_chars=120)
+                    if len(short_d) < len(raw_d):
+                        has_hidden_notes = True
+                    sig_line += f" — {short_d}"
             lines.append(sig_line)
     elif omitted:
         lines.append(f"Props(0 displayed/{data.get('total_properties', 0)}{omitted_note})")
 
-    methods = data.get("methods") or []
     if methods:
         lines.append(f"Methods({len(methods)}/{data.get('total_methods', len(methods))}):")
         for m in methods:
@@ -235,8 +258,32 @@ def format_interface_card(data: Dict[str, Any]) -> str:
             elif isinstance(m.get("python_mapping"), dict) and m["python_mapping"].get("pywin32_call"):
                 sig_line += f" | py: {m['python_mapping']['pywin32_call']}"
             if m.get("description"):
-                sig_line += f" — {sanitize_doc_text(m['description'], max_chars=120)}"
+                if is_lossless:
+                    sig_line += f" — {sanitize_doc_text(m['description'])}"
+                else:
+                    raw_d = sanitize_doc_text(m["description"])
+                    short_d = sanitize_doc_text(m["description"], max_chars=120)
+                    if len(short_d) < len(raw_d):
+                        has_hidden_notes = True
+                    sig_line += f" — {short_d}"
             lines.append(sig_line)
+            if is_lossless:
+                for prm in m.get("params") or []:
+                    if prm.get("description"):
+                        lines.append(f"    Param `{prm.get('name', '')}` ({prm.get('type', '')}): {prm['description']}")
+                if m.get("returns_desc"):
+                    lines.append(f"    Returns: {m['returns_desc']}")
+                pmap = m.get("python_mapping")
+                if isinstance(pmap, dict):
+                    if pmap.get("out_parameters"):
+                        lines.append(f"    OutParams: {pmap['out_parameters']}")
+                    if pmap.get("safearray_note"):
+                        lines.append(f"    SafeArray: {pmap['safearray_note']}")
+            elif m.get("returns_desc") or (
+                isinstance(m.get("python_mapping"), dict)
+                and (m["python_mapping"].get("out_parameters") or m["python_mapping"].get("safearray_note"))
+            ):
+                has_hidden_notes = True
             if m.get("pitfall_warning"):
                 pw = m["pitfall_warning"]
                 lines.append(f"    !CAVEAT[{pw.get('severity', 'WARN')}]: {pw.get('summary', '')}")
@@ -244,26 +291,51 @@ def format_interface_card(data: Dict[str, Any]) -> str:
                     lines.append(f"    Safe: {pw['safe_pattern']}")
 
     enums = data.get("referenced_enums")
+    omitted_enums = data.get("omitted_enums") or []
+    total_enums = data.get("total_referenced_enums", len(enums or {}))
     if enums:
-        lines.append("Enums:")
+        lines.append(f"Enums({len(enums)}/{total_enums}):")
         for ename, evals in enums.items():
             lines.append(f"  {ename}: {evals}")
+    if omitted_enums:
+        lines.append(f"Omitted Enums({len(omitted_enums)}): {', '.join(omitted_enums)} -> call get_catia_enum(\"<Name>\")")
 
     ucs = data.get("usecases") or []
+    total_ucs = data.get("total_usecases", len(ucs))
     if ucs:
-        lines.append(f"Examples({len(ucs)}):")
-        for uc in ucs:
-            lines.append(f"  [{uc.get('context', '')}] {uc.get('code', '').strip()}")
+        if is_lossless:
+            lines.append(f"Examples({len(ucs)}/{total_ucs}):")
+            for idx, uc in enumerate(ucs, 1):
+                lines.append(f"  [{idx}] [{uc.get('context', '')}] {uc.get('code', '').strip()}")
+        else:
+            lines.append(f"Examples({len(ucs)}/{total_ucs}) — pass get_catia_usecases(interface=\"{name}\", index=\"N\") for full code:")
+            for idx, uc in enumerate(ucs, 1):
+                code_str = (uc.get("code") or "").strip()
+                c_lines = len(code_str.splitlines()) if code_str else 0
+                lines.append(f"  [{idx}] {uc.get('context', '') or 'Example'} ({c_lines} lines)")
+    elif total_ucs:
+        lines.append(f"Examples(0/{total_ucs}) -> pass get_catia_usecases(interface=\"{name}\")")
 
     docs = data.get("linked_official_docs") or []
+    total_docs = data.get("total_linked_docs", len(docs))
     if docs:
-        doc_strs = [f"{d.get('doc_id', '')}#{d.get('line_no', 0)} ({d.get('code_context', '')})" for d in docs]
-        lines.append("Docs: " + " | ".join(doc_strs))
+        if is_lossless:
+            lines.append(f"Docs({len(docs)}/{total_docs}):")
+            for d in docs:
+                note = f" — {d['official_note']}" if d.get("official_note") else ""
+                lines.append(f"  - `{d.get('doc_id', '')}`#{d.get('line_no', 0)} ({d.get('code_context', '')}){note}")
+        else:
+            doc_strs = [f"{d.get('doc_id', '')}#{d.get('line_no', 0)} ({d.get('code_context', '')})" for d in docs]
+            lines.append(f"Docs({len(docs)}/{total_docs}): " + " | ".join(doc_strs))
 
     samples = data.get("linked_sample_scripts") or []
+    total_samples = data.get("total_linked_samples", len(samples))
     if samples:
         smp_strs = [f"{s.get('file', '')}#{s.get('line_no', 0)} ({s.get('code_context', '')})" for s in samples]
-        lines.append("Samples: " + " | ".join(smp_strs))
+        lines.append(f"Samples({len(samples)}/{total_samples}): " + " | ".join(smp_strs))
+
+    if has_hidden_notes or (member_filtered and not is_lossless):
+        lines.append("> Drill-down: pass exact member_name=\"<Member>\" for 100% description, returns, and pywin32/SafeArray specs.")
 
     return "\n".join(lines)
 
@@ -289,8 +361,31 @@ def _append_kv_bar(lines: List[str], pairs: List[tuple[str, Any]]) -> None:
         lines.append(" | ".join(parts))
 
 
-def _append_code_entries(lines: List[str], entries: List[Dict[str, Any]]) -> None:
-    for idx, item in enumerate(entries, 1):
+def _append_code_entries(lines: List[str], entries: List[Dict[str, Any]], *, toc_only: bool = False) -> None:
+    if toc_only:
+        lines.append("\n## Directory (pass `index=\"N\"` or `detail=\"full\"` for 100% code)")
+        for pos, item in enumerate(entries, 1):
+            idx = item.get("index", pos)
+            title = item.get("title") or item.get("context") or f"Entry #{idx}"
+            meta_bits = []
+            if item.get("interface"):
+                meta_bits.append(item["interface"])
+            if item.get("workbench"):
+                meta_bits.append(item["workbench"])
+            if item.get("source"):
+                meta_bits.append(item["source"])
+            c_lines = item.get("code_lines")
+            if c_lines is None:
+                c_lines = len((item.get("code") or "").splitlines()) if item.get("code") else 0
+            meta_bits.append(f"{c_lines} lines")
+            p_cnt = item.get("pitfall_count", len(item.get("pitfalls") or []))
+            if p_cnt:
+                meta_bits.append(f"{p_cnt} pitfalls")
+            lines.append(f"{idx}. **{title}** ({', '.join(meta_bits)})")
+        return
+
+    for pos, item in enumerate(entries, 1):
+        idx = item.get("index", pos)
         title = item.get("title") or item.get("context") or f"Entry #{idx}"
         lines.append(f"\n## {idx}. {title}")
         _append_kv_bar(
@@ -362,53 +457,7 @@ def _strip_duplicate_leading_h1(body: str, title: str) -> str:
     return body
 
 
-def format_doc_page_card(data: Dict[str, Any]) -> str:
-    """Render get_catia_doc_page payload as readable multi-line Markdown without escaped newlines or repeated path roots."""
-    err = _card_error_or_none(data)
-    if err:
-        return err
-
-    title = data.get("title") or data.get("doc_id", "")
-    lines: List[str] = [f"# {title}"]
-    _append_kv_bar(
-        lines,
-        [
-            ("DocID", data.get("doc_id")),
-            ("Release", data.get("catia_release")),
-            ("Category", data.get("category")),
-            ("Module", data.get("module")),
-            ("Solution", data.get("solution")),
-        ],
-    )
-    if data.get("doc_root_resolved"):
-        lines.append(f"DocRoot ({data.get('doc_root_scheme', 'local')}): {data['doc_root_resolved']}")
-    elif data.get("url"):
-        lines.append(f"URL: {data['url']}")
-    if data.get("path_setup_hint"):
-        lines.append(f"> Hint: {data['path_setup_hint']}")
-    if data.get("path_unreachable_hint"):
-        lines.append(f"> Warning: {data['path_unreachable_hint']}")
-    if data.get("headings"):
-        heading_items = [h.strip() for h in str(data["headings"]).split("|") if h.strip()]
-        _append_compact_list(lines, "Headings", heading_items, inline_threshold=4, sep=" | ")
-    if data.get("options_anchors"):
-        lines.append(f"Options: {data['options_anchors']}")
-    if data.get("section_filter"):
-        lines.append(f"SectionFilter: {data['section_filter']} (matched={data.get('section_matched')})")
-
-    warnings = (data.get("warnings") or "").strip()
-    if warnings:
-        warn_items = _normalize_warning_lines(warnings)
-        if warn_items:
-            lines.append("\n> **Warnings:**")
-            for w in warn_items:
-                lines.append(f"> - {w}")
-
-    body = _strip_duplicate_leading_h1((data.get("body_text") or "").strip(), title)
-    if body:
-        lines.append("\n---\n")
-        lines.append(body)
-
+def _append_doc_assets(lines: List[str], data: Dict[str, Any]) -> None:
     linked_docs = data.get("linked_docs") or []
     linked_files = data.get("linked_files") or []
     images = data.get("images") or []
@@ -428,71 +477,232 @@ def format_doc_page_card(data: Dict[str, Any]) -> str:
         rel_imgs = [img.get("rel_path") or img.get("abs_path") or img.get("url") or "" for img in images]
         _append_compact_list(lines, "Images", rel_imgs, inline_threshold=3)
 
+
+def format_doc_page_card(data: Dict[str, Any]) -> str:
+    """
+    Render get_catia_doc_page payload as structured Markdown.
+    Supports 'toc' (distilled outline + drill-down hints), 'warnings', 'assets', 'section'/'lines', and 'full'.
+    """
+    err = _card_error_or_none(data)
+    if err:
+        return err
+
+    title = data.get("title") or data.get("doc_id", "")
+    view_mode = data.get("view_mode") or ("section" if data.get("section_filter") else "full")
+    b_chars = data.get("body_chars")
+    b_lines = data.get("body_lines")
+    len_str = f"{b_chars} chars ({b_lines} lines)" if b_chars is not None and b_lines is not None else None
+
+    if view_mode == "warnings":
+        warn_items = _normalize_warning_lines((data.get("warnings") or "").strip())
+        lines: List[str] = [f"# {title} — Warnings ({len(warn_items)})"]
+        _append_kv_bar(lines, [("DocID", data.get("doc_id")), ("Release", data.get("catia_release"))])
+        if warn_items:
+            lines.append("")
+            for w in warn_items:
+                lines.append(f"> - {w}")
+        else:
+            lines.append("No official warnings recorded on this page.")
+        return "\n".join(lines)
+
+    if view_mode == "assets":
+        lines = [f"# {title} — Assets"]
+        _append_kv_bar(lines, [("DocID", data.get("doc_id")), ("Release", data.get("catia_release"))])
+        if data.get("doc_root_resolved"):
+            lines.append(f"DocRoot ({data.get('doc_root_scheme', 'local')}): {data['doc_root_resolved']}")
+        elif data.get("url"):
+            lines.append(f"URL: {data['url']}")
+        _append_doc_assets(lines, data)
+        if not (data.get("linked_docs") or data.get("linked_files") or data.get("images")):
+            lines.append("No images, linked docs, or linked files on this page.")
+        return "\n".join(lines)
+
+    lines = [f"# {title}"]
+    _append_kv_bar(
+        lines,
+        [
+            ("DocID", data.get("doc_id")),
+            ("Release", data.get("catia_release")),
+            ("Category", data.get("category")),
+            ("Module", data.get("module")),
+            ("Solution", data.get("solution")),
+            ("Length", len_str if view_mode == "toc" else None),
+        ],
+    )
+    if data.get("doc_root_resolved"):
+        lines.append(f"DocRoot ({data.get('doc_root_scheme', 'local')}): {data['doc_root_resolved']}")
+    elif data.get("url"):
+        lines.append(f"URL: {data['url']}")
+    if data.get("path_setup_hint"):
+        lines.append(f"> Hint: {data['path_setup_hint']}")
+    if data.get("path_unreachable_hint"):
+        lines.append(f"> Warning: {data['path_unreachable_hint']}")
+    if data.get("options_anchors"):
+        lines.append(f"Options: {data['options_anchors']}")
+
+    warnings = (data.get("warnings") or "").strip()
+    warn_items = _normalize_warning_lines(warnings) if warnings else []
+
+    if view_mode == "toc":
+        if data.get("ix_keywords"):
+            lines.append(f"Keywords: {data['ix_keywords']}")
+        lead = (data.get("lead_summary") or data.get("summary") or "").strip()
+        if lead:
+            lines.append("\n## Summary")
+            lines.append(lead)
+        sections_toc = data.get("sections_toc") or []
+        if sections_toc:
+            lines.append("\n## Contents (pass `section=\"#N\"` or `section=\"Title\"` for 100% section text)")
+            for sec in sections_toc:
+                lvl = max(1, int(sec.get("level", 1)))
+                indent = "  " * (lvl - 1)
+                lines.append(
+                    f"{indent}{sec.get('index')}. {sec.get('title')} "
+                    f"(~{sec.get('char_count', 0)} chars, L{sec.get('line_start')}-L{sec.get('line_end')})"
+                )
+        lines.append("")
+        if warn_items:
+            if len(warn_items) <= 2:
+                lines.append("> **Warnings:**")
+                for w in warn_items:
+                    lines.append(f"> - {w}")
+            else:
+                lines.append(f"> Warnings: {len(warn_items)} items -> pass `view=\"warnings\"`")
+        img_cnt = data.get("images_count", 0)
+        ldoc_cnt = data.get("linked_docs_count", 0)
+        lfile_cnt = data.get("linked_files_count", 0)
+        if img_cnt or ldoc_cnt or lfile_cnt:
+            lines.append(f"> Assets: Images({img_cnt}), Linked Docs({ldoc_cnt}), Linked Files({lfile_cnt}) -> pass `view=\"assets\"`")
+        lines.append("> Full Page: pass `view=\"full\"`")
+        return "\n".join(lines)
+
+    # Full or section/lines view
+    if data.get("section_filter"):
+        sel = data.get("selected_section")
+        if sel:
+            lines.append(
+                f"Section: #{sel['index']} {sel['title']} (L{sel['line_start']}-L{sel['line_end']}, {sel['char_count']} chars)"
+            )
+        else:
+            lines.append(f"SectionFilter: {data['section_filter']} (matched={data.get('section_matched')})")
+    elif data.get("headings"):
+        heading_items = [h.strip() for h in str(data["headings"]).split("|") if h.strip()]
+        _append_compact_list(lines, "Headings", heading_items, inline_threshold=4, sep=" | ")
+
+    ambiguous = data.get("section_ambiguous_matches") or []
+    if len(ambiguous) > 1:
+        cand_str = ", ".join(f"#{a['index']} {a['title']} (L{a['line_start']}-L{a['line_end']})" for a in ambiguous)
+        lines.append(f"> Ambiguous section match ({len(ambiguous)}): {cand_str} — pass `section=\"#N\"` for exact section.")
+
+    if view_mode == "full" and warn_items:
+        lines.append("\n> **Warnings:**")
+        for w in warn_items:
+            lines.append(f"> - {w}")
+    elif view_mode in ("section", "lines") and warn_items:
+        lines.append(f"> Page Warnings ({len(warn_items)}) -> pass `view=\"warnings\"`")
+
+    body = _strip_duplicate_leading_h1((data.get("body_text") or "").strip(), title)
+    if body:
+        lines.append("\n---\n")
+        lines.append(body)
+
+    show_assets = view_mode in ("full", "assets") or bool(data.get("card_include_assets"))
+    if show_assets:
+        _append_doc_assets(lines, data)
+    else:
+        img_cnt = data.get("images_count", len(data.get("images") or []))
+        ldoc_cnt = data.get("linked_docs_count", len(data.get("linked_docs") or []))
+        lfile_cnt = data.get("linked_files_count", len(data.get("linked_files") or []))
+        if img_cnt or ldoc_cnt or lfile_cnt:
+            lines.append(f"\n> Page Assets: Images({img_cnt}), Linked Docs({ldoc_cnt}), Linked Files({lfile_cnt}) -> pass `view=\"assets\"`")
     return "\n".join(lines)
 
 
 def format_usecases_card(data: Dict[str, Any]) -> str:
-    """Render get_catia_usecases payload as readable Markdown with fenced code blocks."""
+    """Render get_catia_usecases payload as directory TOC or 100% fenced code blocks."""
     err = _card_error_or_none(data)
     if err:
         return err
 
     target = ".".join(p for p in (data.get("interface"), data.get("member")) if p) or "Query"
     lines: List[str] = [f"# Usecases: {target}"]
+    entries = data.get("usecases") or []
     _append_kv_bar(
         lines,
         [
             ("Source", data.get("source_filter")),
-            ("Total", data.get("total_examples", 0)),
+            ("Total", _format_match_count(data.get("total_examples", len(entries)), data.get("total_available"))),
         ],
     )
     if data.get("message"):
         lines.append(data["message"])
-    _append_code_entries(lines, data.get("usecases") or [])
+    dmode = (data.get("detail_mode") or "auto").lower()
+    idx_filter = (data.get("index_filter") or "").strip()
+    toc_only = (dmode == "toc") or (dmode == "auto" and not idx_filter and len(entries) >= 2)
+    _append_code_entries(lines, entries, toc_only=toc_only)
     return "\n".join(lines)
 
 
 def format_recipes_card(data: Dict[str, Any]) -> str:
-    """Render search_catia_recipes payload as readable Markdown cards."""
+    """Render search_catia_recipes payload as directory TOC or 100% fenced code blocks."""
     err = _card_error_or_none(data)
     if err:
         return err
 
     lines: List[str] = [f'# Recipes: "{data.get("query", "")}"']
+    recipes = data.get("recipes") or []
     _append_kv_bar(
         lines,
         [
             ("Workbench", data.get("workbench_filter") or "all"),
             ("Source", data.get("source_filter")),
-            ("Matches", data.get("total_matches", 0)),
+            ("Matches", _format_match_count(data.get("total_matches", len(recipes)), data.get("total_available"))),
         ],
     )
-    recipes = data.get("recipes") or []
     if not recipes:
         lines.append("No matching recipes found.")
     else:
-        _append_code_entries(lines, recipes)
+        dmode = (data.get("detail_mode") or "auto").lower()
+        idx_filter = (data.get("index_filter") or "").strip()
+        toc_only = (dmode == "toc") or (dmode == "auto" and not idx_filter and len(recipes) >= 2)
+        _append_code_entries(lines, recipes, toc_only=toc_only)
     return "\n".join(lines)
 
 
 def format_enum_card(data: Dict[str, Any]) -> str:
-    """Render get_catia_enum payload as a compact text/Markdown card."""
+    """Render get_catia_enum payload as a compact text/Markdown card with lossless single/full mode."""
     err = _card_error_or_none(data)
     if err:
         return err
 
+    is_full = (data.get("detail_mode") or "auto").lower() == "full"
     lines: List[str] = [f"# Enum: {data.get('name', '')}"]
     if data.get("description"):
-        lines.append(f"Desc: {sanitize_doc_text(data['description'], max_chars=240)}")
+        desc = sanitize_doc_text(data["description"]) if is_full else sanitize_doc_text(data["description"], max_chars=240)
+        lines.append(f"Desc: {desc}")
     mv = data.get("matched_value")
     if isinstance(mv, dict):
-        desc = f" — {mv['description']}" if mv.get("description") else ""
+        desc = f" — {sanitize_doc_text(mv['description'])}" if mv.get("description") else ""
         lines.append(f"Matched: {mv.get('name', '')} = {mv.get('value')}{desc}")
     vals = data.get("values") or []
     lines.append(f"Values({len(vals)}):")
+    has_truncated = False
     for v in vals:
-        desc = f" — {sanitize_doc_text(v['description'], max_chars=140)}" if v.get("description") else ""
+        raw_vdesc = v.get("description") or ""
+        if raw_vdesc:
+            if is_full:
+                desc = f" — {sanitize_doc_text(raw_vdesc)}"
+            else:
+                full_d = sanitize_doc_text(raw_vdesc)
+                short_d = sanitize_doc_text(raw_vdesc, max_chars=140)
+                if len(short_d) < len(full_d):
+                    has_truncated = True
+                desc = f" — {short_d}"
+        else:
+            desc = ""
         lines.append(f"  {v.get('value')}: {v.get('name', '')}{desc}")
+    if has_truncated and not is_full:
+        lines.append('> Some enum descriptions truncated; pass `member_name="<Name>"` or `detail="full"` for 100% text.')
     return "\n".join(lines)
 
 
@@ -568,7 +778,7 @@ def format_search_docs_card(data: Dict[str, Any]) -> str:
         lines,
         [
             ("Release", data.get("catia_release")),
-            ("Matches", data.get("total_matches", 0)),
+            ("Matches", _format_match_count(data.get("total_matches", 0), data.get("total_available"))),
         ],
     )
     results = data.get("results") or []
@@ -609,7 +819,7 @@ def format_search_api_card(data: Dict[str, Any]) -> str:
         lines,
         [
             ("Type", data.get("filter_type", "all")),
-            ("Matches", data.get("total_matches", 0)),
+            ("Matches", _format_match_count(data.get("total_matches", 0), data.get("total_available"))),
         ],
     )
     for idx, item in enumerate(data.get("results") or [], 1):
@@ -666,7 +876,7 @@ def format_search_settings_card(data: Dict[str, Any]) -> str:
             ("Release", data.get("catia_release")),
             ("Scope", data.get("scope")),
             ("NLSFile", data.get("nls_file_filter")),
-            ("Matches", data.get("total_nls_matches", 0)),
+            ("Matches", _format_match_count(data.get("total_nls_matches", 0), data.get("total_nls_available"))),
         ],
     )
     entries = data.get("nls_entries") or []
@@ -700,7 +910,7 @@ def format_search_samples_card(data: Dict[str, Any]) -> str:
         lines,
         [
             ("Release", data.get("catia_release")),
-            ("Matches", data.get("total_matches", 0)),
+            ("Matches", _format_match_count(data.get("total_matches", 0), data.get("total_available"))),
         ],
     )
     if data.get("doc_root_resolved"):
@@ -717,11 +927,15 @@ def format_search_samples_card(data: Dict[str, Any]) -> str:
         lines.append("No matching sample files found.")
         return "\n".join(lines)
 
+    has_preview_only = False
     for idx, item in enumerate(results, 1):
         kind = "binary" if item.get("is_binary") else "text"
         size_b = item.get("size_bytes")
         size_s = f", {size_b}B" if size_b is not None else ""
-        lines.append(f"\n{idx}. [{item.get('source', '')}] `{item.get('rel_path', '')}` ({item.get('ext', '')}{size_s}, {kind})")
+        t_lines = item.get("total_lines")
+        t_chars = item.get("total_chars")
+        span_s = f", {t_lines} lines / {t_chars} chars" if (t_lines is not None and not item.get("is_binary")) else ""
+        lines.append(f"\n{idx}. [{item.get('source', '')}] `{item.get('rel_path', '')}` ({item.get('ext', '')}{size_s}{span_s}, {kind})")
         if item.get("url"):
             lines.append(f"   URL: {item['url']}")
         if item.get("content"):
@@ -730,7 +944,10 @@ def format_search_samples_card(data: Dict[str, Any]) -> str:
             lines.append(item["content"].rstrip())
             lines.append("```")
         elif item.get("preview"):
+            has_preview_only = True
             lines.append("```")
             lines.append(item["preview"].rstrip())
             lines.append("```")
+    if has_preview_only:
+        lines.append('\n> Preview only; pass `sample_id="<rel_path>"` (with optional `start_line`/`end_line`) for 100% content.')
     return "\n".join(lines)
