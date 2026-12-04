@@ -192,4 +192,48 @@ def test_search_recipes(db):
     assert any(r["workbench"] == "PartDesign" for r in res_part)
 
 
+def test_get_enum_explicit_values_and_member_search(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    from tests.conftest import build_synthetic_core_db
+
+    db_file = build_synthetic_core_db(tmp_path / "explicit_enum.db")
+    monkeypatch.setenv("CATALYST_DB_PATH", str(db_file))
+    conn = sqlite3.connect(db_file)
+    conn.execute(
+        "INSERT INTO enums (name, description, values_json) VALUES (?, ?, ?)",
+        (
+            "CustomExplicitEnum",
+            "Explicit enum fixture.",
+            json.dumps([
+                {"name": "ModeAlpha", "description": "", "value": 10},
+                {"name": "ModeBeta", "description": ""},
+                {"name": "ModeNeg", "description": "", "value": -1},
+            ]),
+        ),
+    )
+    # Drop apis_fts to verify _ensure_fts_indexes rebuilds enum member tokens
+    conn.execute("DROP TABLE IF EXISTS apis_fts")
+    conn.commit()
+    conn.close()
+
+    custom_db = CatalystDB(db_file)
+    res_alpha = custom_db.get_enum(name="CustomExplicitEnum", value=10)
+    assert res_alpha is not None
+    assert res_alpha["matched_value"]["name"] == "ModeAlpha"
+    assert res_alpha["matched_value"]["value"] == 10
+
+    res_beta = custom_db.get_enum(member_name="ModeBeta")
+    assert res_beta is not None
+    assert res_beta["matched_value"]["value"] == 11
+
+    res_neg = custom_db.get_enum(name="CustomExplicitEnum", value=-1)
+    assert res_neg is not None
+    assert res_neg["matched_value"]["name"] == "ModeNeg"
+
+    search_hits = custom_db.search("ModeBeta", item_type="enum")
+    assert any(h["name"] == "CustomExplicitEnum" for h in search_hits)
+
+
+
 

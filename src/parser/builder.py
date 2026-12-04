@@ -345,10 +345,15 @@ class CatalystBuilder:
                 ).fetchall():
                     fts_rows.append(("interface", name, expand_camel_tokens(name), desc, fw, "", name, "", 0, 0))
 
-                for name, desc in cursor.execute(
-                    "SELECT name, COALESCE(description, '') FROM enums"
+                for name, desc, vjson in cursor.execute(
+                    "SELECT name, COALESCE(description, ''), COALESCE(values_json, '[]') FROM enums"
                 ).fetchall():
-                    fts_rows.append(("enum", name, expand_camel_tokens(name), desc, "", "", name, "", 0, 0))
+                    try:
+                        vnames = " ".join(v.get("name", "") for v in json.loads(vjson) if v.get("name"))
+                    except Exception:
+                        vnames = ""
+                    tokens = f"{expand_camel_tokens(name)} {vnames}".strip()
+                    fts_rows.append(("enum", name, tokens, desc, "", "", name, "", 0, 0))
 
                 for iface, name, ptype, ro, decl, desc in cursor.execute(
                     "SELECT interface_name, name, COALESCE(type, ''), readonly, COALESCE(declared_in, ''), COALESCE(description, '') FROM properties"
