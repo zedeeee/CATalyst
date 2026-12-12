@@ -3,10 +3,12 @@ MCP Server for CATalyst.
 Exposes CATIA V5 Automation API knowledge as tools to AI Assistants via the Model Context Protocol.
 """
 
-import os
 import json
 import logging
+import os
 import sys
+import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
@@ -19,42 +21,138 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.engine.db import CatalystDB
 from src.engine.docs_db import CatalystDocsDB, resolve_docs_db_path
-from src.engine.formatter import (
+from src.engine.formatting import (
     format_doc_page_card,
     format_enum_card,
     format_interface_card,
+    format_interface_chain_card,
     format_mcp_output,
     format_recipes_card,
+    format_script_verification_card,
     format_search_api_card,
     format_search_docs_card,
     format_search_samples_card,
     format_search_settings_card,
     format_search_syntax_card,
+    format_session_info_card,
     format_usecases_card,
     resolve_output_format,
 )
-
-try:
-    from mcp.server.fastmcp import FastMCP
-    mcp = FastMCP("CATalyst", description="CATIA V5 Automation API Knowledge Base")
-except (ImportError, ModuleNotFoundError):
-    try:
-        from mcp.server.mcpserver import MCPServer
-        mcp = MCPServer("CATalyst", description="CATIA V5 Automation API Knowledge Base")
-    except ImportError:
-        try:
-            from mcp.server import Server
-            mcp = Server("CATalyst")
-        except ImportError:
-            class DummyMCP:
-                def tool(self, *args, **kwargs):
-                    def decorator(func):
-                        return func
-                    return decorator
-            mcp = DummyMCP()
+from src.engine.script_verifier import verify_catia_script as _verify_catia_script
 
 _db_instance: Optional[CatalystDB] = None
 _docs_db_instance: Optional[CatalystDocsDB] = None
+_db_lock = threading.Lock()
+_docs_db_lock = threading.Lock()
+
+
+def _close_db_instance(inst: Any, label: str) -> None:
+    if inst is None:
+        return
+    close_fn = getattr(inst, "close_all", None) or getattr(inst, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as e:
+            logger.debug(f"Failed to close {label}: {e}")
+
+
+@asynccontextmanager
+async def _server_lifespan(_server: Any):
+    try:
+        yield {}
+    finally:
+        global _db_instance, _docs_db_instance
+        with _db_lock:
+            db_inst = _db_instance
+            _db_instance = None
+        _close_db_instance(db_inst, "CatalystDB")
+
+        with _docs_db_lock:
+            docs_inst = _docs_db_instance
+            _docs_db_instance = None
+        _close_db_instance(docs_inst, "CatalystDocsDB")
+
+
+try:
+    from mcp.server.fastmcp import FastMCP
+except (ImportError, ModuleNotFoundError):
+    try:
+        from mcp.server.mcpserver import MCPServer as FastMCP
+    except (ImportError, ModuleNotFoundError) as exc:
+        raise ImportError(
+            "Missing 'mcp' FastMCP/MCPServer runtime. Install project dependencies with `uv sync`."
+        ) from exc
+
+mcp = FastMCP(
+    "CATalyst",
+    description="CATIA V5 Automation API Knowledge Base",
+    lifespan=_server_lifespan,
+)
+
+
+_VALID_INTERFACE_DETAILS = ("auto", "summary", "compact", "full")
+_VALID_CODE_SOURCES = ("all", "official", "community")
+_VALID_CODE_DETAILS = ("auto", "toc", "full")
+_VALID_API_ITEM_TYPES = ("all", "interface", "enum", "property", "method")
+_VALID_API_DETAILS = ("full", "compact")
+_VALID_ENUM_DETAILS = ("auto", "full")
+_VALID_DOC_CATEGORIES = ("all", "user_guide", "options", "automation_doc")
+_VALID_DOC_VIEWS = ("auto", "toc", "full", "warnings", "assets")
+_VALID_SETTINGS_SCOPES = ("all", "options", "headers", "accelerators")
+_VALID_SAMPLE_SOURCES = ("all", "doc_samples", "startup")
+_VALID_SCRIPT_LANGUAGES = ("auto", "python", "vbscript")
+
+
+def _clamp_int(value: int, low: int, high: int) -> int:
+    return max(low, min(high, int(value)))
+
+
+def _clamp_limit(limit: int, *, low: int = 1, high: int = 50) -> int:
+    return _clamp_int(limit, low, high)
+
+
+def _clamp_max_usecases(max_usecases: int) -> int:
+    return _clamp_int(max_usecases, 0, 20)
+
+
+def _clamp_max_chars(max_chars: int, *, low: int = 1, high: int = 200000) -> int:
+    return _clamp_int(max_chars, low, high)
+
+
+def _validate_choice(
+    value: str,
+    param_name: str,
+    allowed: tuple[str, ...],
+    *,
+    default: str,
+) -> tuple[str, Optional[str]]:
+    norm = (value or default).strip().lower()
+    if norm not in allowed:
+        expected = ", ".join(f"'{v}'" for v in allowed)
+        return "", f"Invalid '{param_name}': '{value}'. Expected one of: {expected}."
+    return norm, None
+
+
+def _validate_line_range(start_line: int, end_line: int) -> Optional[str]:
+    if start_line < 0 or end_line < 0:
+        return "Invalid line range: 'start_line' and 'end_line' must be >= 0."
+    if start_line > 0 and end_line > 0 and start_line > end_line:
+        return f"Invalid line range: start_line ({start_line}) must be <= end_line ({end_line})."
+    return None
+
+
+def _parse_index_spec(index_spec: str) -> tuple[List[int], Optional[str]]:
+    spec = (index_spec or "").strip()
+    if not spec:
+        return [], None
+    indices: List[int] = []
+    for raw_tok in spec.split(","):
+        tok = raw_tok.strip().lstrip("#")
+        if not tok or not tok.isdigit() or int(tok) <= 0:
+            return [], f"Invalid 'index': '{index_spec}'. Expected positive 1-based integer(s) like '1' or '1,3'."
+        indices.append(int(tok))
+    return indices, None
 
 
 def _tool_error(message: str, output_format: str = "") -> str:
@@ -79,30 +177,37 @@ def get_db() -> Optional[CatalystDB]:
     global _db_instance
     if _db_instance is not None:
         return _db_instance
-    try:
-        _db_instance = CatalystDB()
-        return _db_instance
-    except Exception as e:
-        logger.error(f"Failed to connect to CatalystDB: {e}")
-        return None
+    with _db_lock:
+        if _db_instance is not None:
+            return _db_instance
+        try:
+            _db_instance = CatalystDB()
+            return _db_instance
+        except Exception as e:
+            logger.error(f"Failed to connect to CatalystDB: {e}")
+            return None
 
 
 def get_docs_db() -> Optional[CatalystDocsDB]:
     """Dynamically initializes or retrieves the optional CatalystDocsDB connection."""
     global _docs_db_instance
-    if _docs_db_instance is not None:
-        if _docs_db_instance.db_path.exists():
-            return _docs_db_instance
-        _docs_db_instance = None
-    try:
-        resolved = resolve_docs_db_path()
-        if resolved is None:
-            return None
-        _docs_db_instance = CatalystDocsDB(resolved)
+    if _docs_db_instance is not None and _docs_db_instance.db_path.exists():
         return _docs_db_instance
-    except Exception as e:
-        logger.error(f"Failed to connect to CatalystDocsDB: {e}")
-        return None
+    with _docs_db_lock:
+        if _docs_db_instance is not None:
+            if _docs_db_instance.db_path.exists():
+                return _docs_db_instance
+            _close_db_instance(_docs_db_instance, "stale CatalystDocsDB")
+            _docs_db_instance = None
+        try:
+            resolved = resolve_docs_db_path()
+            if resolved is None:
+                return None
+            _docs_db_instance = CatalystDocsDB(resolved)
+            return _docs_db_instance
+        except Exception as e:
+            logger.error(f"Failed to connect to CatalystDocsDB: {e}")
+            return None
 
 
 @mcp.tool()
@@ -127,10 +232,10 @@ def get_catia_interface(
     
     Args:
         name: Name of the interface (e.g., 'Pad', 'Prism', 'PartDocument', 'VisPropertySet')
-        interface_name: Alias for name
-        interface: Alias for name
+        interface_name: [deprecated alias] Alias for name
+        interface: [deprecated alias] Alias for name
         member_name: Optional property/method filter (exact, comma-separated, or wildcard e.g. '*Fillet*')
-        member: Alias for member_name
+        member: [deprecated alias] Alias for member_name
         from_interface: Optional starting COM interface to compute shortest access chain (e.g., 'Application')
         include_usecases: Whether to include code examples (default: True, set False for signature-only)
         max_usecases: Maximum usecases to return in overview mode (default: 3)
@@ -146,6 +251,13 @@ def get_catia_interface(
         if not target_name:
             return _tool_error("Missing interface name. Please provide 'name' or 'interface_name'.", output_format)
 
+        eff_detail, detail_err = _validate_choice(detail, "detail", _VALID_INTERFACE_DETAILS, default="auto")
+        if detail_err:
+            return _tool_error(detail_err, output_format)
+
+        eff_max_usecases = _clamp_max_usecases(max_usecases)
+        eff_include_usecases = bool(include_usecases) and eff_max_usecases > 0
+
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
@@ -153,9 +265,9 @@ def get_catia_interface(
         res = db.get_interface(
             target_name,
             member_name=target_member if target_member else None,
-            include_usecases=include_usecases,
-            max_usecases=max_usecases,
-            detail=detail,
+            include_usecases=eff_include_usecases,
+            max_usecases=eff_max_usecases,
+            detail=eff_detail,
             include_base_members=include_base_members,
             inline_enums=True,
         )
@@ -163,19 +275,25 @@ def get_catia_interface(
             return _tool_error(f"Interface '{target_name}' not found in CATIA V5 documentation.", output_format)
 
         if start_iface and isinstance(res, dict) and "name" in res:
-            is_compact_nav = (detail != "full") and (not target_member)
+            is_compact_nav = (eff_detail != "full") and (not target_member)
             nav = db.get_navigation_path(res["name"], from_interface=start_iface, compact=is_compact_nav)
             if nav:
                 res["navigation_path"] = nav
 
         docs_db = get_docs_db()
-        if docs_db and isinstance(res, dict) and "name" in res and "member_not_found" not in res:
+        if (
+            docs_db
+            and eff_max_usecases > 0
+            and isinstance(res, dict)
+            and "name" in res
+            and "member_not_found" not in res
+        ):
             try:
                 linkages = docs_db.get_api_linkages(
                     res["name"],
                     member_name=target_member if (target_member and "*" not in target_member and "," not in target_member) else None,
-                    max_samples=max_usecases if max_usecases > 0 else 5,
-                    max_docs=max_usecases if max_usecases > 0 else 5,
+                    max_samples=eff_max_usecases,
+                    max_docs=eff_max_usecases,
                 )
                 if linkages.get("linked_official_docs"):
                     res["linked_official_docs"] = linkages["linked_official_docs"]
@@ -215,10 +333,10 @@ def get_catia_usecases(
     
     Args:
         interface: Name of the interface (e.g., 'VisPropertySet', 'Selection', 'Pad', 'Product')
-        interface_name: Alias for interface
-        name: Alias for interface
+        interface_name: [deprecated alias] Alias for interface
+        name: [deprecated alias] Alias for interface
         member: Optional method or property name (e.g., 'SetRealColor', 'Search')
-        member_name: Alias for member
+        member_name: [deprecated alias] Alias for member
         source: Filter by source: 'all' (default: official first, then community), 'official', or 'community'
         query: Optional intent or scenario keywords (e.g., 'export step', 'bounding box')
         detail: Granularity: 'auto' (directory TOC if >=2 hits, full code if 1 or index set), 'toc', or 'full'
@@ -229,33 +347,51 @@ def get_catia_usecases(
     try:
         target_if = (interface or interface_name or name).strip()
         target_mbr = (member or member_name).strip()
-        target_src = (source or "all").strip().lower()
         target_q = query.strip()
         idx_spec = (index or "").strip()
-        detail_norm = (detail or "auto").strip().lower()
+
+        target_src, src_err = _validate_choice(source, "source", _VALID_CODE_SOURCES, default="all")
+        if src_err:
+            return _tool_error(src_err, output_format)
+        detail_norm, detail_err = _validate_choice(detail, "detail", _VALID_CODE_DETAILS, default="auto")
+        if detail_err:
+            return _tool_error(detail_err, output_format)
+        requested_indices, idx_err = _parse_index_spec(idx_spec)
+        if idx_err:
+            return _tool_error(idx_err, output_format)
+
+        eff_limit = _clamp_limit(limit)
+        fetch_limit = max(eff_limit, max(requested_indices), 50) if requested_indices else eff_limit
 
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
 
         if not target_if and target_q:
-            meta_res = db.search_recipes_with_meta(query=target_q, source=target_src, limit=limit)
+            meta_res = db.search_recipes_with_meta(query=target_q, source=target_src, limit=fetch_limit)
         elif target_if:
             meta_res = db.get_usecases_with_meta(
                 target_if,
                 member=target_mbr if target_mbr else None,
                 source=target_src,
                 query=target_q if target_q else None,
-                limit=limit,
+                limit=fetch_limit,
             )
         else:
             return _tool_error("Missing parameters. Please provide 'interface' or scenario 'query'.", output_format)
 
         results = meta_res["items"]
-        if idx_spec:
-            results = db.slice_entries_by_index(results, idx_spec)
-            if detail_norm == "auto":
-                detail_norm = "full"
+        if requested_indices:
+            if results:
+                sliced = db.slice_entries_by_index(results, idx_spec)
+                if not sliced:
+                    return _tool_error(
+                        f"Index '{idx_spec}' is out of range. Valid range is 1..{len(results)}.",
+                        output_format,
+                    )
+                results = sliced
+                if detail_norm == "auto":
+                    detail_norm = "full"
 
         if not results:
             desc = f"{target_if}.{target_mbr}" if (target_if and target_mbr) else (target_if or target_q)
@@ -268,7 +404,8 @@ def get_catia_usecases(
                     "total_examples": 0,
                     "total_available": meta_res["total_available"],
                     "has_more": False,
-                    "message": f"No code examples found for '{desc}'."
+                    "message": f"No code examples found for '{desc}'.",
+                    "usecases": [],
                 },
                 output_format=output_format,
                 card_renderer=format_usecases_card,
@@ -312,7 +449,7 @@ def search_catia_recipes(
     
     Args:
         query: Intent or scenario keywords (e.g., 'export step', 'bounding box', 'bom mass', 'title block')
-        keyword: Alias for query
+        keyword: [deprecated alias] Alias for query
         workbench: Optional workbench filter ('Assembly', 'PartDesign', 'Drafting', 'GenerativeShapeDesign')
         source: Filter by 'all', 'official', or 'community' (default: 'all')
         detail: Granularity: 'auto' (directory TOC if >=2 hits, full code if 1 or index set), 'toc', or 'full'
@@ -329,9 +466,20 @@ def search_catia_recipes(
             )
 
         target_wb = workbench.strip() if workbench else None
-        target_src = (source or "all").strip().lower()
         idx_spec = (index or "").strip()
-        detail_norm = (detail or "auto").strip().lower()
+
+        target_src, src_err = _validate_choice(source, "source", _VALID_CODE_SOURCES, default="all")
+        if src_err:
+            return _tool_error(src_err, output_format)
+        detail_norm, detail_err = _validate_choice(detail, "detail", _VALID_CODE_DETAILS, default="auto")
+        if detail_err:
+            return _tool_error(detail_err, output_format)
+        requested_indices, idx_err = _parse_index_spec(idx_spec)
+        if idx_err:
+            return _tool_error(idx_err, output_format)
+
+        eff_limit = _clamp_limit(limit)
+        fetch_limit = max(eff_limit, max(requested_indices), 50) if requested_indices else eff_limit
 
         db = get_db()
         if not db:
@@ -341,13 +489,20 @@ def search_catia_recipes(
             query=search_query,
             workbench=target_wb,
             source=target_src,
-            limit=limit,
+            limit=fetch_limit,
         )
         results = meta_res["items"]
-        if idx_spec:
-            results = db.slice_entries_by_index(results, idx_spec)
-            if detail_norm == "auto":
-                detail_norm = "full"
+        if requested_indices:
+            if results:
+                sliced = db.slice_entries_by_index(results, idx_spec)
+                if not sliced:
+                    return _tool_error(
+                        f"Index '{idx_spec}' is out of range. Valid range is 1..{len(results)}.",
+                        output_format,
+                    )
+                results = sliced
+                if detail_norm == "auto":
+                    detail_norm = "full"
 
         return format_mcp_output(
             {
@@ -383,7 +538,7 @@ def get_catia_search_syntax(
     Args:
         workbench: Optional workbench filter ('PartDesign', 'GenerativeShapeDesign', 'Drafting', 'Assembly', 'GenericTopology')
         query_type: Optional geometry/feature type filter (e.g., 'Pad', 'Hole', 'Point', 'DrwText', 'Face')
-        query: Alias for query_type
+        query: [deprecated alias] Alias for query_type
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
@@ -423,9 +578,9 @@ def search_catia_api(
     
     Args:
         query: Search keywords (e.g., 'ServicePack', 'ActiveDocument', 'PartNumber', 'fillet')
-        keyword: Alias for query
+        keyword: [deprecated alias] Alias for query
         item_type: Filter by 'all', 'interface', 'enum', 'property', or 'method'
-        type: Alias for item_type
+        type: [deprecated alias] Alias for item_type
         include_catnls: Probe *.CATNls/*.CATRsc when 0 COM hits (default False; set True to look up Command Header IDs/shortcuts)
         include_cross_links: Include host_interfaces_summary, related_recipes, and related_docs (default True)
         detail: Result granularity: 'full' (default) or 'compact' (omits descriptions)
@@ -437,13 +592,20 @@ def search_catia_api(
         if not search_query:
             return _tool_error("Missing search query. Please provide 'query' or 'keyword'.", output_format)
 
-        filter_type = (item_type if item_type != "all" else (type or "all")).strip()
+        raw_filter_type = (item_type if item_type != "all" else (type or "all")).strip()
+        filter_type, type_err = _validate_choice(raw_filter_type, "item_type", _VALID_API_ITEM_TYPES, default="all")
+        if type_err:
+            return _tool_error(type_err, output_format)
+        eff_detail, detail_err = _validate_choice(detail, "detail", _VALID_API_DETAILS, default="full")
+        if detail_err:
+            return _tool_error(detail_err, output_format)
+        eff_limit = _clamp_limit(limit)
 
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
 
-        search_meta = db.search_with_meta(search_query, item_type=filter_type, limit=limit, detail=detail)
+        search_meta = db.search_with_meta(search_query, item_type=filter_type, limit=eff_limit, detail=eff_detail)
         results = search_meta["results"]
         
         # If searching for property/method or single member query, check host interface aggregation
@@ -483,8 +645,8 @@ def search_catia_api(
                             {"doc_id": d["doc_id"], "title": d["title"], "category": d["category"]}
                             for d in doc_hits["results"]
                         ]
-                except Exception:
-                    pass
+                except Exception as de:
+                    logger.debug(f"Failed to cross-link related docs in search_catia_api: {de}")
             if len(results) == 0 and not reverse_hosts:
                 if include_catnls and " " not in search_query and len(search_query) >= 3:
                     try:
@@ -497,8 +659,8 @@ def search_catia_api(
                         )
                         if nls_hits.get("nls_entries"):
                             payload["related_catnls_headers"] = nls_hits["nls_entries"]
-                    except Exception:
-                        pass
+                    except Exception as ne:
+                        logger.debug(f"Failed to probe CATNls headers in search_catia_api: {ne}")
                 payload["hint"] = (
                     "No COM Automation API matches found. For GUI Command Header IDs or shortcuts, "
                     "call search_catia_settings(scope='headers'|'accelerators') or pass include_catnls=True; "
@@ -528,11 +690,11 @@ def get_catia_enum(
     
     Args:
         name: The name of the enum (e.g., 'CatProductSource') or member (e.g., 'catProductMade')
-        enum_name: Alias for name
-        enum: Alias for name
+        enum_name: [deprecated alias] Alias for name
+        enum: [deprecated alias] Alias for name
         value: Numeric index/value to reverse-lookup (e.g., 0, 1)
         member_name: Exact enum member name to reverse-lookup (e.g., 'catProductMade')
-        member: Alias for member_name
+        member: [deprecated alias] Alias for member_name
         detail: Granularity: 'auto' (compact overview, full matched value) or 'full' (no value description truncation)
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
@@ -546,6 +708,10 @@ def get_catia_enum(
                 output_format,
             )
 
+        eff_detail, detail_err = _validate_choice(detail, "detail", _VALID_ENUM_DETAILS, default="auto")
+        if detail_err:
+            return _tool_error(detail_err, output_format)
+
         db = get_db()
         if not db:
             return _core_db_missing_error(output_format)
@@ -555,7 +721,7 @@ def get_catia_enum(
             query_desc = target_name or target_member or f"value={value}"
             return _tool_error(f"Enum '{query_desc}' not found.", output_format)
 
-        res["detail_mode"] = (detail or "auto").strip().lower()
+        res["detail_mode"] = eff_detail
         return format_mcp_output(res, output_format=output_format, card_renderer=format_enum_card)
     except Exception as e:
         logger.exception(f"Exception in get_catia_enum: {e}")
@@ -590,7 +756,7 @@ def search_catia_docs(
 
     Args:
         query: Full-text search keywords (e.g., 'Catalog Batch Mode', 'Document Template', 'Resolved Family Components')
-        keyword: Alias for query
+        keyword: [deprecated alias] Alias for query
         category: Filter by 'all' (default), 'user_guide', 'options', or 'automation_doc'
         module: Optional module directory filter (e.g., 'cceug_C2', 'bascuctg_C2', 'cfyugpkt_C2')
         solution: Optional CATIA solution filter (e.g., 'Infrastructure', 'Mechanical Design')
@@ -602,16 +768,20 @@ def search_catia_docs(
         q = (query or keyword).strip()
         if not q:
             return _tool_error("Missing query.", output_format)
+        eff_category, cat_err = _validate_choice(category, "category", _VALID_DOC_CATEGORIES, default="all")
+        if cat_err:
+            return _tool_error(cat_err, output_format)
+        eff_limit = _clamp_limit(limit)
         docs_db = get_docs_db()
         if not docs_db:
             return _docs_missing_error(output_format)
         res = docs_db.search_docs(
             query=q,
-            category=category,
+            category=eff_category,
             module=module,
             solution=solution,
             include_snippet=include_snippet,
-            limit=limit,
+            limit=eff_limit,
         )
         return format_mcp_output(res, output_format=output_format, card_renderer=format_search_docs_card)
     except Exception as e:
@@ -651,10 +821,17 @@ def get_catia_doc_page(
             return _tool_error("Missing doc_id.", output_format)
         try:
             resolved_fmt = resolve_output_format(output_format)
-        except ValueError:
-            resolved_fmt = "card"
+        except ValueError as err:
+            return json.dumps({"isError": True, "error": str(err)}, ensure_ascii=False)
 
-        effective_view = (view or "auto").strip().lower()
+        effective_view, view_err = _validate_choice(view, "view", _VALID_DOC_VIEWS, default="auto")
+        if view_err:
+            return _tool_error(view_err, output_format)
+        line_err = _validate_line_range(start_line, end_line)
+        if line_err:
+            return _tool_error(line_err, output_format)
+        eff_max_chars = _clamp_max_chars(max_chars)
+
         if resolved_fmt in ("json", "compact_json") and effective_view == "auto" and not (section or start_line or end_line):
             effective_view = "full"
 
@@ -666,7 +843,7 @@ def get_catia_doc_page(
             section=section,
             view=effective_view,
             include_images=include_images,
-            max_chars=max_chars,
+            max_chars=eff_max_chars,
             start_line=start_line,
             end_line=end_line,
         )
@@ -709,6 +886,10 @@ def search_catia_settings(
     try:
         if not (query or "").strip() and not (nls_file or "").strip():
             return _tool_error("Provide 'query' or 'nls_file'.", output_format)
+        eff_scope, scope_err = _validate_choice(scope, "scope", _VALID_SETTINGS_SCOPES, default="all")
+        if scope_err:
+            return _tool_error(scope_err, output_format)
+        eff_limit = _clamp_limit(limit)
         docs_db = get_docs_db()
         if not docs_db:
             return _docs_missing_error(output_format)
@@ -716,9 +897,9 @@ def search_catia_settings(
             query=query,
             nls_file=nls_file,
             options_only=options_only,
-            scope=scope,
+            scope=eff_scope,
             include_related_docs=include_related_docs,
-            limit=limit,
+            limit=eff_limit,
         )
         return format_mcp_output(res, output_format=output_format, card_renderer=format_search_settings_card)
     except Exception as e:
@@ -761,6 +942,15 @@ def search_catia_samples(
         output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
     """
     try:
+        eff_source, src_err = _validate_choice(source, "source", _VALID_SAMPLE_SOURCES, default="all")
+        if src_err:
+            return _tool_error(src_err, output_format)
+        line_err = _validate_line_range(start_line, end_line)
+        if line_err:
+            return _tool_error(line_err, output_format)
+        eff_max_chars = _clamp_max_chars(max_chars)
+        eff_limit = _clamp_limit(limit)
+
         docs_db = get_docs_db()
         if not docs_db:
             return _docs_missing_error(output_format)
@@ -768,14 +958,14 @@ def search_catia_samples(
             query=query,
             ext=ext,
             module=module,
-            source=source,
+            source=eff_source,
             sample_id=sample_id,
             include_content=include_content,
             include_binary=include_binary,
-            max_chars=max_chars,
+            max_chars=eff_max_chars,
             start_line=start_line,
             end_line=end_line,
-            limit=limit,
+            limit=eff_limit,
         )
         return format_mcp_output(res, output_format=output_format, card_renderer=format_search_samples_card)
     except Exception as e:
@@ -783,8 +973,112 @@ def search_catia_samples(
         return _tool_error(f"Internal Server Error in search_catia_samples: {str(e)}", output_format)
 
 
+@mcp.tool()
+def verify_catia_script(
+    code: str = "",
+    language: str = "auto",
+    output_format: str = "",
+) -> str:
+    """
+    Statically verify a Python or VBScript/CATScript CATIA V5 script offline against
+    catalyst.db COM IDL members, argument counts, and data/pitfalls.json caveats.
+
+    Args:
+        code: Source code of the Python (pywin32) or VBScript/CATScript macro to verify
+        language: Script language: 'auto' (default), 'python', or 'vbscript'
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
+    """
+    try:
+        if not (code or "").strip():
+            return _tool_error(
+                "Missing script 'code'. Please provide Python or VBScript/CATScript source code to verify.",
+                output_format,
+            )
+
+        eff_lang, lang_err = _validate_choice(language, "language", _VALID_SCRIPT_LANGUAGES, default="auto")
+        if lang_err:
+            return _tool_error(lang_err, output_format)
+
+        db = get_db()
+        if not db:
+            return _core_db_missing_error(output_format)
+
+        res = _verify_catia_script(code, db, language=eff_lang)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_script_verification_card)
+    except Exception as e:
+        logger.exception(f"Exception in verify_catia_script: {e}")
+        return _tool_error(f"Internal Server Error in verify_catia_script: {str(e)}", output_format)
+
+
+@mcp.tool()
+def get_catia_session_info(output_format: str = "") -> str:
+    """
+    Inspect the host environment and active CATIA V5 COM session (read-only).
+    Reports connection status, release/service pack, active workbench, open documents,
+    selection count, CATEnv paths, and catalyst_docs.db version alignment.
+    Does not require catalyst.db.
+
+    Args:
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
+    """
+    try:
+        from src.client import CatiaClient
+
+        client = CatiaClient()
+        try:
+            info = client.get_session_info()
+        finally:
+            close_fn = getattr(client, "close", None)
+            if callable(close_fn):
+                close_fn()
+        return format_mcp_output(info, output_format=output_format, card_renderer=format_session_info_card)
+    except Exception as e:
+        logger.exception(f"Exception in get_catia_session_info: {e}")
+        return _tool_error(f"Internal Server Error in get_catia_session_info: {str(e)}", output_format)
+
+
+@mcp.tool()
+def get_catia_interface_chain(
+    target: str = "",
+    from_interface: str = "Application",
+    max_hops: int = 8,
+    output_format: str = "",
+) -> str:
+    """
+    Resolve a multi-hop COM navigation chain from `from_interface` to `target` with
+    intermediate signatures, pywin32 calls, and caveats in a single call.
+
+    Args:
+        target: Target CATIA COM interface name (e.g., 'Pad', 'Material', 'RenderingMaterial')
+        from_interface: Starting COM interface (default: 'Application')
+        max_hops: Maximum BFS hops to search (1..15, default: 8)
+        output_format: Output format: 'card' (Markdown, default), 'json' (multiline), or 'compact_json' (single-line)
+    """
+    try:
+        target_name = (target or "").strip()
+        if not target_name:
+            return _tool_error("Missing target interface. Please provide 'target'.", output_format)
+
+        start_iface = (from_interface or "Application").strip() or "Application"
+        eff_hops = _clamp_int(max_hops, 1, 15)
+
+        db = get_db()
+        if not db:
+            return _core_db_missing_error(output_format)
+
+        res = db.get_interface_chain(target_name, from_interface=start_iface, max_hops=eff_hops)
+        return format_mcp_output(res, output_format=output_format, card_renderer=format_interface_chain_card)
+    except Exception as e:
+        logger.exception(f"Exception in get_catia_interface_chain: {e}")
+        return _tool_error(f"Internal Server Error in get_catia_interface_chain: {str(e)}", output_format)
+
+
+def main() -> None:
+    """Entry point for running the CATalyst MCP server over stdio."""
+    mcp.run()
+
+
 if __name__ == "__main__":
-    if hasattr(mcp, "run"):
-        mcp.run()
+    main()
 
 
