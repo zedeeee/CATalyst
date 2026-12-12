@@ -12,6 +12,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
@@ -22,11 +23,122 @@ from src.engine.local_config import (
     resolve_doc_root_location as _resolve_doc_root_5tier,
     resolve_install_root_location as _resolve_install_root_5tier,
 )
+from src.engine.sqlite_base import BaseSQLiteEngine, build_fts5_query, escape_like
 from src.parser.docs_parser import BINARY_SAMPLE_EXTS, parse_catrsc_file
 
 logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+_KNOWN_SETTING_CONTROLLERS: Dict[str, str] = {
+    "cache": "CacheSettingAtt",
+    "catcache": "CacheSettingAtt",
+    "memorywarning": "MemoryWarningSettingAtt",
+    "visualization": "VisualizationSettingAtt",
+    "catvisu": "VisualizationSettingAtt",
+    "generalsession": "GeneralSessionSettingAtt",
+    "catgeneralsession": "GeneralSessionSettingAtt",
+    "step": "StepSettingAtt",
+    "catstep": "StepSettingAtt",
+    "iges": "IgesSettingAtt",
+    "catiges": "IgesSettingAtt",
+    "drafting": "DraftingSettingAtt",
+    "catdrw": "DraftingSettingAtt",
+    "asmgeneral": "AsmGeneralSettingAtt",
+    "catasmgeneral": "AsmGeneralSettingAtt",
+    "partinfrastructure": "PartInfrastructureSettingAtt",
+    "catprt": "PartInfrastructureSettingAtt",
+    "units": "UnitsSheetSettingAtt",
+    "unitssheet": "UnitsSheetSettingAtt",
+    "dlname": "DLNameSettingAtt",
+    "dlnames": "DLNameSettingAtt",
+    "treeviz": "TreeVizSettingAtt",
+    "cattreeviz": "TreeVizSettingAtt",
+    "knowledgesheet": "KnowledgeSheetSettingAtt",
+    "material": "MaterialSettingAtt",
+    "print": "PrintSettingAtt",
+}
+
+_XML_BRIDGE_HINT = (
+    'XML roundtrip: CATSTART.exe -run "CATBatGenXMLSet.exe <OutDir> <RepoName>" / '
+    'CATSTART.exe -run "CATBatImpXMLSet.exe <XmlFile>"'
+)
+
+
+def _parse_setting_controllers_meta(meta: Dict[str, str]) -> Tuple[Dict[str, str], List[str]]:
+    """Parse optional docs_meta['setting_controllers'] JSON (dict or list of *SettingAtt names)."""
+    raw = (meta.get("setting_controllers") or "").strip()
+    if not raw:
+        return {}, []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return {}, []
+    mapping: Dict[str, str] = {}
+    names: List[str] = []
+    if isinstance(parsed, dict):
+        for k, v in parsed.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                mapping[k.strip().lower()] = v.strip()
+                names.append(v.strip())
+    elif isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+    return mapping, names
+
+
+def _resolve_setting_bridge(
+    file_stem: str,
+    nls_key: str,
+    is_option_file: bool,
+    entry_kind: str,
+    ctrl_map: Dict[str, str],
+    ctrl_names: List[str],
+    row_ctrl: Optional[str] = None,
+) -> Tuple[Optional[str], str]:
+    """
+    Resolve COM *SettingAtt SettingController name for a CATNls entry when possible,
+    otherwise provide the CATBatGenXMLSet / CATBatImpXMLSet XML roundtrip bridge hint.
+    """
+    if row_ctrl and row_ctrl.strip():
+        ctrl = row_ctrl.strip()
+        return ctrl, f"COM SettingController: catia.SettingControllers.Item('{ctrl}')"
+
+    stem = (file_stem or "").strip()
+    stem_low = stem.lower()
+    if stem_low in ctrl_map:
+        ctrl = ctrl_map[stem_low]
+        return ctrl, f"COM SettingController: catia.SettingControllers.Item('{ctrl}')"
+
+    # Direct *SettingAtt suffix in file_stem
+    if stem_low.endswith("settingatt") and len(stem) > len("SettingAtt"):
+        return stem, f"COM SettingController: catia.SettingControllers.Item('{stem}')"
+
+    # Match against setting_controllers list from docs_meta
+    norm_stem = re.sub(r"^(?:cat|cati?a)", "", stem_low)
+    norm_stem = re.sub(r"(?:options?|settings?|tabpage|editor|dlg|frame|page|panel|nls)$", "", norm_stem)
+    if norm_stem and len(norm_stem) >= 3:
+        for cand in ctrl_names:
+            cand_base = re.sub(r"settingatt$", "", cand.lower())
+            if cand_base and (cand_base == norm_stem or cand_base == stem_low):
+                return cand, f"COM SettingController: catia.SettingControllers.Item('{cand}')"
+
+    # Match against known standard CATIA V5 *SettingAtt interfaces
+    for key_tok, ctrl in _KNOWN_SETTING_CONTROLLERS.items():
+        if stem_low == key_tok or norm_stem == key_tok or (
+            len(key_tok) >= 4 and (stem_low.startswith(key_tok) or norm_stem.startswith(key_tok))
+        ):
+            return ctrl, f"COM SettingController: catia.SettingControllers.Item('{ctrl}')"
+
+    if entry_kind == "header":
+        cmd_id = (nls_key or "").split(".")[0]
+        return None, f"GUI Command Header: catia.StartCommand('{cmd_id}')" if cmd_id else "GUI Command Header"
+    if entry_kind == "accelerator":
+        return None, "GUI Keyboard Accelerator (CATRsc)"
+
+    return None, _XML_BRIDGE_HINT
 
 
 def resolve_docs_db_path(db_path: Optional[Union[str, Path]] = None) -> Optional[Path]:
@@ -81,14 +193,19 @@ def _join_portable_url(base_url: str, rel_path: str) -> str:
     return f"{clean_base}/{'/'.join(parts)}" if parts else clean_base
 
 
+_HIGH_LATENCY_PROBE_SEC = 0.25
+
+
 def _resolve_portable_target(
     base_root: Optional[Union[Path, str]],
     rel_path: str,
+    verify_paths: bool = True,
 ) -> Tuple[Dict[str, str], bool]:
     """
     Resolve a portable relative path against a local Path, SMB UNC Path, or HTTP(S) base URL.
     - HTTP(S) returns {'url': ...} without setting 'abs_path' (avoids misleading local file readers).
-    - Local / SMB returns {'abs_path': ...} when reachable, gracefully returning ({}, False) on OSError.
+    - Local / SMB returns {'abs_path': ...} when reachable (or unconditionally when verify_paths=False),
+      gracefully returning ({}, False) on OSError.
     """
     if not base_root:
         return {}, False
@@ -96,6 +213,8 @@ def _resolve_portable_target(
         return {"url": _join_portable_url(base_root, rel_path)}, True
 
     cand = _join_portable_rel(Path(base_root), rel_path)
+    if not verify_paths:
+        return {"abs_path": str(cand)}, True
     try:
         if cand.exists():
             return {"abs_path": str(cand)}, True
@@ -125,28 +244,14 @@ def resolve_runtime_install_root(meta: Dict[str, str]) -> Optional[Union[Path, s
 
 
 from src.engine.text_utils import split_camel_case as _split_camel_case
-from src.engine.synonyms import expand_bilingual_queries
+from src.engine.synonyms import contains_cjk, expand_bilingual_queries
+
+_escape_like = escape_like
 
 
 def _format_fts_tokens(query: str, joiner: str = " AND ") -> str:
     """Convert raw query into safe FTS5 prefix MATCH syntax, preserving explicit OR."""
-    raw = (query or "").strip()
-    if not raw:
-        return ""
-    if " OR " in raw:
-        parts = [p.strip() for p in raw.split(" OR ") if p.strip()]
-        formatted = []
-        for p in parts:
-            sub = _format_fts_tokens(p, joiner=" AND ")
-            if sub:
-                formatted.append(f"({sub})")
-        return " OR ".join(formatted)
-
-    cleaned = re.sub(r'["\'\*\^\:\(\)\{\}\[\]\+\-\~\?\\/\.]+', " ", raw)
-    tokens = [t.strip() for t in cleaned.split() if t.strip() and t.upper() not in {"AND", "OR", "NOT"}]
-    if not tokens:
-        return ""
-    return joiner.join(f'"{t}"*' for t in tokens)
+    return build_fts5_query(query, operator=joiner, preserve_explicit_or=True)
 
 
 _DOC_TOC_CHAR_THRESHOLD = 2500
@@ -238,15 +343,21 @@ def _extract_lead_summary(body_text: str, max_chars: int = 520) -> str:
     lines = body_text.splitlines()
     lead_lines: List[str] = []
     skipped_h1 = False
+    in_fence = False
     for ln in lines:
         s = ln.strip()
-        if not skipped_h1 and re.match(r"^#\s+", s):
-            skipped_h1 = True
+        if s.startswith("```"):
+            in_fence = not in_fence
+            lead_lines.append(ln)
             continue
-        if skipped_h1 and re.match(r"^#{1,4}\s+", s):
-            break
-        if re.match(r"^#{2,4}\s+", s):
-            break
+        if not in_fence:
+            if not skipped_h1 and re.match(r"^#\s+", s):
+                skipped_h1 = True
+                continue
+            if skipped_h1 and re.match(r"^#{1,4}\s+", s):
+                break
+            if re.match(r"^#{2,4}\s+", s):
+                break
         lead_lines.append(ln)
     full_lead = "\n".join(lead_lines).strip()
     if len(full_lead) <= max_chars:
@@ -268,7 +379,7 @@ def _extract_lead_summary(body_text: str, max_chars: int = 520) -> str:
     return f'{cut}\n… (truncated, {rem} more chars -> pass view="full")'
 
 
-class CatalystDocsDB:
+class CatalystDocsDB(BaseSQLiteEngine):
     """Thread-safe read-only query engine over portable catalyst_docs.db."""
 
     def __init__(self, db_path: Optional[Union[str, Path]] = None) -> None:
@@ -278,29 +389,23 @@ class CatalystDocsDB:
                 "CATalyst offline docs database (catalyst_docs.db) not found. "
                 "Build it locally with: `uv run python build_docs.py --doc-root <Bxxdoc> --install-root <Bxx>`."
             )
-        self.db_path = resolved
-        self._local = threading.local()
+        super().__init__(resolved)
         self._catnls_lock = threading.Lock()
         self._catnls_ready = False
-
-    @property
-    def conn(self) -> sqlite3.Connection:
-        conn_instance = getattr(self._local, "conn", None)
-        if conn_instance is None:
-            conn_instance = sqlite3.connect(self.db_path, check_same_thread=False)
-            conn_instance.row_factory = sqlite3.Row
-            self._local.conn = conn_instance
-        return conn_instance
+        self._linkage_lock = threading.Lock()
 
     def get_meta(self) -> Dict[str, str]:
         cur = self.conn.cursor()
         cur.execute("SELECT key, value FROM docs_meta")
         return {row["key"]: row["value"] for row in cur.fetchall()}
 
-    def _has_column(self, table: str, column: str) -> bool:
+    def _get_table_columns(self, table: str) -> List[str]:
+        """Return ordered column names for a validated SQLite table or FTS5 virtual table."""
+        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", table or ""):
+            raise ValueError(f"Invalid SQL table identifier: {table!r}")
         cur = self.conn.cursor()
         cur.execute(f"PRAGMA table_info({table})")
-        return any(row["name"] == column for row in cur.fetchall())
+        return [row[1] for row in cur.fetchall()]
 
     def search_docs(
         self,
@@ -327,6 +432,18 @@ class CatalystDocsDB:
         mod_norm = (module or "").strip()
         sol_norm = (solution or "").strip()
         has_links = self._has_column("doc_pages", "linked_files_json")
+        fts_cols = self._get_table_columns("doc_pages_fts")
+        page_weight_map = {
+            "title": 10.0,
+            "options_anchors": 8.0,
+            "ix_keywords": 8.0,
+            "headings": 5.0,
+            "summary": 4.0,
+            "body_text": 1.0,
+            "camel_tokens": 6.0,
+        }
+        bm25_weights = ", ".join(str(page_weight_map.get(col, 1.0)) for col in fts_cols) if fts_cols else "10.0, 8.0, 8.0, 5.0, 4.0, 1.0"
+        body_col_idx = fts_cols.index("body_text") if "body_text" in fts_cols else 5
 
         def _exec(match_expr: str) -> Tuple[List[sqlite3.Row], int]:
             where_parts = ["doc_pages_fts MATCH ?"]
@@ -335,11 +452,11 @@ class CatalystDocsDB:
                 where_parts.append("p.category = ?")
                 params.append(cat_norm)
             if mod_norm:
-                where_parts.append("LOWER(p.module) LIKE LOWER(?)")
-                params.append(f"%{mod_norm}%")
+                where_parts.append("LOWER(p.module) LIKE LOWER(?) ESCAPE '\\'")
+                params.append(f"%{_escape_like(mod_norm)}%")
             if sol_norm:
-                where_parts.append("LOWER(p.solution) LIKE LOWER(?)")
-                params.append(f"%{sol_norm}%")
+                where_parts.append("LOWER(p.solution) LIKE LOWER(?) ESCAPE '\\'")
+                params.append(f"%{_escape_like(sol_norm)}%")
 
             where_sql = " AND ".join(where_parts)
             extra_cols = ", p.linked_files_json" if has_links else ""
@@ -355,9 +472,9 @@ class CatalystDocsDB:
                     p.summary,
                     p.warnings,
                     p.images_json{extra_cols},
-                    snippet(doc_pages_fts, 5, '', '', '...', 24) AS snippet,
+                    snippet(doc_pages_fts, {body_col_idx}, '', '', '...', 24) AS snippet,
                     (
-                        bm25(doc_pages_fts, 10.0, 8.0, 8.0, 5.0, 4.0, 1.0)
+                        bm25(doc_pages_fts, {bm25_weights})
                         + CASE WHEN p.doc_id LIKE '%Source%.htm' THEN 4.0 ELSE 0.0 END
                         + CASE WHEN p.category IN ('options', 'user_guide') THEN -1.5 ELSE 0.0 END
                     ) AS score
@@ -381,36 +498,54 @@ class CatalystDocsDB:
 
         rows, total_avail = _exec(fts_and)
         fallback_used = False
+        has_cjk = contains_cjk(query)
+        alt_queries: Optional[List[str]] = None
         if not rows:
             camel_split = _split_camel_case(query)
             if camel_split != query:
                 fts_camel = _format_fts_tokens(camel_split, joiner=" AND ")
                 if fts_camel and fts_camel != fts_and:
                     rows, total_avail = _exec(fts_camel)
-        if not rows and (" AND " in fts_and or _split_camel_case(query) != query):
-            fts_or = _format_fts_tokens(_split_camel_case(query), joiner=" OR ")
-            if fts_or:
-                rows, total_avail = _exec(fts_or)
-                fallback_used = bool(rows)
-        if not rows:
-            for alt_q in expand_bilingual_queries(query):
+        # When CJK is present, try bilingual concept expansion with strict AND BEFORE loose OR fallback
+        if not rows and has_cjk:
+            alt_queries = expand_bilingual_queries(query)
+            for alt_q in alt_queries:
                 alt_fts = _format_fts_tokens(alt_q, joiner=" AND ")
                 if alt_fts:
                     rows, total_avail = _exec(alt_fts)
                     if rows:
                         fallback_used = True
                         break
-                alt_or = _format_fts_tokens(alt_q, joiner=" OR ")
-                if alt_or and alt_or != alt_fts:
-                    rows, total_avail = _exec(alt_or)
-                    if rows:
-                        fallback_used = True
-                        break
+        if not rows and (" AND " in fts_and or _split_camel_case(query) != query):
+            fts_or = _format_fts_tokens(_split_camel_case(query), joiner=" OR ")
+            if fts_or:
+                rows, total_avail = _exec(fts_or)
+                fallback_used = bool(rows)
+        if not rows:
+            if alt_queries is None:
+                alt_queries = expand_bilingual_queries(query)
+            if not has_cjk:
+                for alt_q in alt_queries:
+                    alt_fts = _format_fts_tokens(alt_q, joiner=" AND ")
+                    if alt_fts:
+                        rows, total_avail = _exec(alt_fts)
+                        if rows:
+                            fallback_used = True
+                            break
+            if not rows:
+                for alt_q in alt_queries:
+                    alt_or = _format_fts_tokens(alt_q, joiner=" OR ")
+                    alt_and = _format_fts_tokens(alt_q, joiner=" AND ")
+                    if alt_or and alt_or != alt_and:
+                        rows, total_avail = _exec(alt_or)
+                        if rows:
+                            fallback_used = True
+                            break
 
         results: List[Dict[str, Any]] = []
         for r in rows:
-            imgs = json.loads(r["images_json"] or "[]")
-            lfiles = json.loads(r["linked_files_json"] or "[]") if has_links else []
+            imgs = json.loads(r["images_json"] or "[]") or []
+            lfiles = (json.loads(r["linked_files_json"] or "[]") or []) if has_links else []
             warn_preview = (r["warnings"] or "").strip()
             if len(warn_preview) > 220:
                 warn_preview = warn_preview[:220] + "..."
@@ -466,11 +601,13 @@ class CatalystDocsDB:
         max_chars: int = 12000,
         start_line: int = 0,
         end_line: int = 0,
+        verify_paths: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """
         Retrieve a single official documentation page with progressive TOC distillation and lossless section slicing.
         view: 'auto' (TOC when long + multi-section, full when short), 'toc', 'full', 'warnings', or 'assets'.
         Resolves relative paths of HTML, images, and linked sample files against runtime CATALYST_DOC_ROOT.
+        Pass verify_paths=False to skip Path.exists() probing (useful for high-latency SMB shares).
         """
         meta = self.get_meta()
         norm_id = (doc_id or "").strip().replace("\\", "/")
@@ -478,7 +615,10 @@ class CatalystDocsDB:
         cur.execute("SELECT * FROM doc_pages WHERE doc_id = ?", (norm_id,))
         row = cur.fetchone()
         if not row:
-            cur.execute("SELECT * FROM doc_pages WHERE LOWER(doc_id) LIKE LOWER(?) LIMIT 1", (f"%/{norm_id}",))
+            cur.execute(
+                "SELECT * FROM doc_pages WHERE LOWER(doc_id) LIKE LOWER(?) ESCAPE '\\' LIMIT 1",
+                (f"%/{_escape_like(norm_id)}",),
+            )
             row = cur.fetchone()
         if not row:
             return None
@@ -486,11 +626,21 @@ class CatalystDocsDB:
         row_dict = dict(row)
         raw_body = row_dict.get("body_text") or ""
         raw_warnings = (row_dict.get("warnings") or "").strip()
-        raw_imgs = json.loads(row_dict.get("images_json") or "[]")
-        raw_linked_docs = json.loads(row_dict.get("linked_docs_json") or "[]")
-        raw_linked_files = json.loads(row_dict.get("linked_files_json") or "[]")
+        raw_imgs = json.loads(row_dict.get("images_json") or "[]") or []
+        raw_linked_docs = json.loads(row_dict.get("linked_docs_json") or "[]") or []
+        raw_linked_files = json.loads(row_dict.get("linked_files_json") or "[]") or []
 
-        sections_toc = _extract_sections_toc(raw_body)
+        sections_toc: Optional[List[Dict[str, Any]]] = None
+        raw_toc_json = row_dict.get("sections_toc_json")
+        if raw_toc_json:
+            try:
+                parsed_toc = json.loads(raw_toc_json)
+                if isinstance(parsed_toc, list):
+                    sections_toc = parsed_toc
+            except Exception:
+                sections_toc = None
+        if sections_toc is None:
+            sections_toc = _extract_sections_toc(raw_body)
         sec_filter = (section or "").strip()
         has_slice = bool(sec_filter or start_line > 0 or end_line > 0)
         view_norm = (view or "auto").strip().lower()
@@ -538,12 +688,22 @@ class CatalystDocsDB:
         doc_root_loc = resolve_runtime_doc_root(meta)
         doc_scheme = classify_location_scheme(doc_root_loc)
         had_unreachable_target = False
+        effective_verify = bool(verify_paths)
+        root_unreachable = False
 
         def _attach_target(rel_p: str) -> Dict[str, Any]:
-            nonlocal had_unreachable_target
+            nonlocal had_unreachable_target, effective_verify
             entry: Dict[str, Any] = {"rel_path": rel_p}
             if doc_root_loc:
-                resolved_fields, ok = _resolve_portable_target(doc_root_loc, rel_p)
+                if root_unreachable:
+                    had_unreachable_target = True
+                    return entry
+                t0 = time.perf_counter()
+                resolved_fields, ok = _resolve_portable_target(
+                    doc_root_loc, rel_p, verify_paths=effective_verify
+                )
+                if effective_verify and (time.perf_counter() - t0) > _HIGH_LATENCY_PROBE_SEC:
+                    effective_verify = False
                 if ok:
                     entry.update(resolved_fields)
                 else:
@@ -599,11 +759,18 @@ class CatalystDocsDB:
             ]
 
         if doc_root_loc:
-            page_fields, page_ok = _resolve_portable_target(doc_root_loc, row_dict["doc_id"])
+            t0 = time.perf_counter()
+            page_fields, page_ok = _resolve_portable_target(
+                doc_root_loc, row_dict["doc_id"], verify_paths=effective_verify
+            )
+            if effective_verify and (time.perf_counter() - t0) > _HIGH_LATENCY_PROBE_SEC:
+                effective_verify = False
             if page_ok:
                 result.update(page_fields)
             else:
                 had_unreachable_target = True
+                if doc_scheme == "smb":
+                    root_unreachable = True
         else:
             result["path_setup_hint"] = (
                 "CATIA doc root not configured on this machine (abs_path/url omitted). "
@@ -645,46 +812,60 @@ class CatalystDocsDB:
             cur = self.conn.cursor()
             if not self._catnls_ready:
                 if not self._has_column("catnls_entries", "entry_kind"):
-                    cur.execute("ALTER TABLE catnls_entries ADD COLUMN entry_kind TEXT DEFAULT 'ui'")
-                    cur.execute("CREATE INDEX IF NOT EXISTS idx_catnls_kind ON catnls_entries(entry_kind)")
-                    cur.execute("UPDATE catnls_entries SET entry_kind = 'accelerator' WHERE LOWER(nls_key) LIKE '%.accelerator'")
-                    cur.execute(
-                        "UPDATE catnls_entries SET entry_kind = 'option' "
-                        "WHERE entry_kind = 'ui' AND (is_option_file = 1 OR LOWER(nls_key) LIKE '%option%')"
-                    )
-                    cur.execute(
-                        "UPDATE catnls_entries SET entry_kind = 'header' "
-                        "WHERE entry_kind = 'ui' AND ("
-                        "LOWER(file_stem) LIKE '%header' OR LOWER(file_stem) LIKE '%cmd' "
-                        "OR LOWER(nls_key) LIKE '%.title' OR LOWER(nls_key) LIKE '%.help' "
-                        "OR LOWER(nls_key) LIKE '%.shorthelp' OR LOWER(nls_key) LIKE '%.longhelp' "
-                        "OR LOWER(nls_key) LIKE '%.undotitle')"
-                    )
-                    self.conn.commit()
+                    try:
+                        cur.execute("ALTER TABLE catnls_entries ADD COLUMN entry_kind TEXT DEFAULT 'ui'")
+                        cur.execute("CREATE INDEX IF NOT EXISTS idx_catnls_kind ON catnls_entries(entry_kind)")
+                        cur.execute("UPDATE catnls_entries SET entry_kind = 'accelerator' WHERE LOWER(nls_key) LIKE '%.accelerator'")
+                        cur.execute(
+                            "UPDATE catnls_entries SET entry_kind = 'option' "
+                            "WHERE entry_kind = 'ui' AND (is_option_file = 1 OR LOWER(nls_key) LIKE '%option%')"
+                        )
+                        cur.execute(
+                            "UPDATE catnls_entries SET entry_kind = 'header' "
+                            "WHERE entry_kind = 'ui' AND ("
+                            "LOWER(file_stem) LIKE '%header' OR LOWER(file_stem) LIKE '%cmd' "
+                            "OR LOWER(nls_key) LIKE '%.title' OR LOWER(nls_key) LIKE '%.help' "
+                            "OR LOWER(nls_key) LIKE '%.shorthelp' OR LOWER(nls_key) LIKE '%.longhelp' "
+                            "OR LOWER(nls_key) LIKE '%.undotitle')"
+                        )
+                        self.conn.commit()
+                    except sqlite3.OperationalError as e:
+                        logger.warning(f"Skipping catnls entry_kind self-heal (readonly/operational error): {e}")
+                        try:
+                            self.conn.rollback()
+                        except Exception:
+                            pass
                 self._catnls_ready = True
 
-            if need_accelerators:
-                has_acc = cur.execute(
-                    "SELECT 1 FROM catnls_entries WHERE entry_kind = 'accelerator' LIMIT 1"
-                ).fetchone()
-                if not has_acc:
-                    install_root = resolve_runtime_install_root(meta)
-                    if isinstance(install_root, Path):
-                        msg_dir = install_root / "resources" / "msgcatalog"
-                        if not msg_dir.exists() and list(install_root.glob("*.CATRsc")):
-                            msg_dir = install_root
-                        if msg_dir.exists():
-                            rsc_rows = []
-                            for fp in sorted(msg_dir.glob("*.CATRsc")):
-                                rsc_rows.extend(parse_catrsc_file(fp))
-                            if rsc_rows:
-                                cur.executemany(
-                                    "INSERT INTO catnls_entries (file_stem, nls_key, text, is_option_file, entry_kind) "
-                                    "VALUES (?, ?, ?, ?, ?)",
-                                    rsc_rows,
-                                )
-                                cur.execute("INSERT INTO catnls_fts(catnls_fts) VALUES('rebuild')")
-                                self.conn.commit()
+            if need_accelerators and self._has_column("catnls_entries", "entry_kind"):
+                try:
+                    has_acc = cur.execute(
+                        "SELECT 1 FROM catnls_entries WHERE entry_kind = 'accelerator' LIMIT 1"
+                    ).fetchone()
+                    if not has_acc:
+                        install_root = resolve_runtime_install_root(meta)
+                        if isinstance(install_root, Path):
+                            msg_dir = install_root / "resources" / "msgcatalog"
+                            if not msg_dir.exists() and list(install_root.glob("*.CATRsc")):
+                                msg_dir = install_root
+                            if msg_dir.exists():
+                                rsc_rows = []
+                                for fp in sorted(msg_dir.glob("*.CATRsc")):
+                                    rsc_rows.extend(parse_catrsc_file(fp))
+                                if rsc_rows:
+                                    cur.executemany(
+                                        "INSERT INTO catnls_entries (file_stem, nls_key, text, is_option_file, entry_kind) "
+                                        "VALUES (?, ?, ?, ?, ?)",
+                                        rsc_rows,
+                                    )
+                                    cur.execute("INSERT INTO catnls_fts(catnls_fts) VALUES('rebuild')")
+                                    self.conn.commit()
+                except sqlite3.OperationalError as e:
+                    logger.warning(f"Skipping accelerator ingestion (readonly/operational error): {e}")
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
 
     def search_settings(
         self,
@@ -707,7 +888,8 @@ class CatalystDocsDB:
         if scope_norm not in ("all", "options", "headers", "accelerators"):
             scope_norm = "all"
 
-        self._ensure_catnls_kind_and_accelerators(meta, need_accelerators=(scope_norm in ("accelerators", "all") and "+" in (query or "")))
+        need_accelerators = scope_norm == "accelerators" or (scope_norm == "all" and "+" in (query or ""))
+        self._ensure_catnls_kind_and_accelerators(meta, need_accelerators=need_accelerators)
 
         clamped = max(1, min(limit, 50))
         q = (query or "").strip()
@@ -728,24 +910,38 @@ class CatalystDocsDB:
             cur.execute(count_sql, q_params)
             return fetched, int(cur.fetchone()[0])
 
+        has_entry_kind = self._has_column("catnls_entries", "entry_kind")
+        has_lang = self._has_column("catnls_entries", "lang")
+        has_setting_ctrl = self._has_column("catnls_entries", "setting_controller")
+        entry_kind_sel_c = "c.entry_kind" if has_entry_kind else "CASE WHEN c.is_option_file = 1 THEN 'option' ELSE 'ui' END AS entry_kind"
+        entry_kind_sel = "entry_kind" if has_entry_kind else "CASE WHEN is_option_file = 1 THEN 'option' ELSE 'ui' END AS entry_kind"
+        extra_cols_c = ""
+        extra_cols = ""
+        if has_lang:
+            extra_cols_c += ", c.lang"
+            extra_cols += ", lang"
+        if has_setting_ctrl:
+            extra_cols_c += ", c.setting_controller"
+            extra_cols += ", setting_controller"
+
         scope_clause = ""
         if scope_norm == "options":
-            scope_clause = "c.entry_kind = 'option'"
+            scope_clause = "c.entry_kind = 'option'" if has_entry_kind else "c.is_option_file = 1"
         elif scope_norm == "headers":
-            scope_clause = "c.entry_kind = 'header'"
+            scope_clause = "c.entry_kind = 'header'" if has_entry_kind else "c.is_option_file = 0"
         elif scope_norm == "accelerators":
-            scope_clause = "c.entry_kind = 'accelerator'"
+            scope_clause = "c.entry_kind = 'accelerator'" if has_entry_kind else "LOWER(c.nls_key) LIKE '%.accelerator'"
         elif options_only:
             scope_clause = "c.is_option_file = 1"
 
         if nf and not q:
-            where_nf = ["LOWER(file_stem) LIKE LOWER(?)"]
-            params_nf: List[Any] = [f"%{nf}%"]
+            where_nf = ["LOWER(file_stem) LIKE LOWER(?) ESCAPE '\\'"]
+            params_nf: List[Any] = [f"%{_escape_like(nf)}%"]
             if scope_clause:
                 where_nf.append(scope_clause.replace("c.", ""))
             where_nf_sql = " AND ".join(where_nf)
             nls_rows, total_nls_avail = _exec_nls(
-                f"SELECT file_stem, nls_key, text, is_option_file, entry_kind FROM catnls_entries WHERE {where_nf_sql} ORDER BY id ASC LIMIT ?",
+                f"SELECT file_stem, nls_key, text, is_option_file, {entry_kind_sel}{extra_cols} FROM catnls_entries WHERE {where_nf_sql} ORDER BY id ASC LIMIT ?",
                 f"SELECT COUNT(*) FROM catnls_entries WHERE {where_nf_sql}",
                 params_nf,
                 clamped,
@@ -756,15 +952,15 @@ class CatalystDocsDB:
                 where = ["catnls_fts MATCH ?"]
                 params: List[Any] = [fts_q]
                 if nf:
-                    where.append("LOWER(c.file_stem) LIKE LOWER(?)")
-                    params.append(f"%{nf}%")
+                    where.append("LOWER(c.file_stem) LIKE LOWER(?) ESCAPE '\\'")
+                    params.append(f"%{_escape_like(nf)}%")
                 if scope_clause:
                     where.append(scope_clause)
                 where_sql = " AND ".join(where)
                 count_sql_fts = f"SELECT COUNT(*) FROM catnls_fts JOIN catnls_entries c ON c.id = catnls_fts.rowid WHERE {where_sql}"
                 if scope_norm == "accelerators":
                     sql = f"""
-                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
+                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c},
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
@@ -781,7 +977,7 @@ class CatalystDocsDB:
                         total_nls_avail = int(cur.fetchone()[0])
                 else:
                     sql = f"""
-                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
+                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c},
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
@@ -812,7 +1008,7 @@ class CatalystDocsDB:
                     where_rel_sql = " AND ".join(where_relaxed)
                     nls_rows, total_nls_avail = _exec_nls(
                         f"""
-                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
+                        SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c},
                                bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
                         FROM catnls_fts
                         JOIN catnls_entries c ON c.id = catnls_fts.rowid
@@ -826,40 +1022,101 @@ class CatalystDocsDB:
                     )
 
                 if not nls_rows and scope_norm == "accelerators":
-                    where_like = ["(LOWER(c.text) LIKE LOWER(?) OR LOWER(c.nls_key) LIKE LOWER(?))"]
-                    like_params: List[Any] = [f"%{q}%", f"%{q}%"]
+                    q_esc = _escape_like(q)
+                    where_like = [
+                        "(LOWER(c.text) LIKE LOWER(?) ESCAPE '\\' OR LOWER(c.nls_key) LIKE LOWER(?) ESCAPE '\\')"
+                    ]
+                    like_params: List[Any] = [f"%{q_esc}%", f"%{q_esc}%"]
                     if nf:
-                        where_like.append("LOWER(c.file_stem) LIKE LOWER(?)")
-                        like_params.append(f"%{nf}%")
-                    where_like.append("c.entry_kind = 'accelerator'")
+                        where_like.append("LOWER(c.file_stem) LIKE LOWER(?) ESCAPE '\\'")
+                        like_params.append(f"%{_escape_like(nf)}%")
+                    where_like.append("c.entry_kind = 'accelerator'" if has_entry_kind else "LOWER(c.nls_key) LIKE '%.accelerator'")
                     where_like_sql = " AND ".join(where_like)
                     nls_rows, total_nls_avail = _exec_nls(
-                        f"SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind FROM catnls_entries c WHERE {where_like_sql} ORDER BY c.id ASC LIMIT ?",
+                        f"SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c} FROM catnls_entries c WHERE {where_like_sql} ORDER BY c.id ASC LIMIT ?",
                         f"SELECT COUNT(*) FROM catnls_entries c WHERE {where_like_sql}",
                         like_params,
                         clamped,
                     )
 
-                if not nls_rows and scope_norm in ("all", "options"):
-                    for alt_q in expand_bilingual_queries(q):
-                        alt_fts = _format_fts_tokens(alt_q, joiner=" OR ")
-                        if alt_fts:
-                            nls_rows, total_nls_avail = _exec_nls(
-                                """
-                                SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, c.entry_kind,
-                                       bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
-                                FROM catnls_fts
-                                JOIN catnls_entries c ON c.id = catnls_fts.rowid
-                                WHERE catnls_fts MATCH ?
-                                ORDER BY score ASC
-                                LIMIT ?
-                                """,
-                                "SELECT COUNT(*) FROM catnls_fts WHERE catnls_fts MATCH ?",
-                                [alt_fts],
-                                clamped,
-                            )
-                            if nls_rows:
-                                break
+                # Direct Chinese CATNls substring search (handles CJK values where FTS5 unicode61 does not segment phrases)
+                if not nls_rows and contains_cjk(q):
+                    q_esc = _escape_like(q)
+                    cjk_where = ["c.text LIKE ? ESCAPE '\\'"]
+                    cjk_params: List[Any] = [f"%{q_esc}%"]
+                    if nf:
+                        cjk_where.append("LOWER(c.file_stem) LIKE LOWER(?) ESCAPE '\\'")
+                        cjk_params.append(f"%{_escape_like(nf)}%")
+                    if scope_clause:
+                        cjk_where.append(scope_clause)
+                    cjk_where_sql = " AND ".join(cjk_where)
+                    nls_rows, total_nls_avail = _exec_nls(
+                        f"SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c} "
+                        f"FROM catnls_entries c WHERE {cjk_where_sql} ORDER BY c.id ASC LIMIT ?",
+                        f"SELECT COUNT(*) FROM catnls_entries c WHERE {cjk_where_sql}",
+                        cjk_params,
+                        clamped,
+                    )
+                    if not nls_rows and scope_norm == "all" and options_only:
+                        cjk_relaxed = [w for w in cjk_where if w != "c.is_option_file = 1"]
+                        cjk_rel_sql = " AND ".join(cjk_relaxed)
+                        nls_rows, total_nls_avail = _exec_nls(
+                            f"SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c} "
+                            f"FROM catnls_entries c WHERE {cjk_rel_sql} ORDER BY c.id ASC LIMIT ?",
+                            f"SELECT COUNT(*) FROM catnls_entries c WHERE {cjk_rel_sql}",
+                            cjk_params,
+                            clamped,
+                        )
+
+                if not nls_rows and scope_norm in ("all", "options", "headers"):
+                    alt_queries = expand_bilingual_queries(q)
+
+                    def _run_bilingual_nls(extra_where: List[str], extra_params: List[Any], joiner: str) -> Tuple[List[sqlite3.Row], int]:
+                        w_sql = " AND ".join(["catnls_fts MATCH ?"] + extra_where)
+                        sel_sql = f"""
+                            SELECT c.file_stem, c.nls_key, c.text, c.is_option_file, {entry_kind_sel_c}{extra_cols_c},
+                                   bm25(catnls_fts, 4.0, 6.0, 2.0) AS score
+                            FROM catnls_fts
+                            JOIN catnls_entries c ON c.id = catnls_fts.rowid
+                            WHERE {w_sql}
+                            ORDER BY score ASC
+                            LIMIT ?
+                        """
+                        cnt_sql = (
+                            f"SELECT COUNT(*) FROM catnls_fts JOIN catnls_entries c ON c.id = catnls_fts.rowid "
+                            f"WHERE {w_sql}"
+                        )
+                        for alt_q in alt_queries:
+                            alt_fts = _format_fts_tokens(alt_q, joiner=joiner)
+                            if not alt_fts:
+                                continue
+                            if joiner == " OR " and " OR " not in alt_fts:
+                                continue
+                            found_rows, found_cnt = _exec_nls(sel_sql, cnt_sql, [alt_fts] + extra_params, clamped)
+                            if found_rows:
+                                return found_rows, found_cnt
+                        return [], 0
+
+                    alt_where: List[str] = []
+                    alt_params: List[Any] = []
+                    if nf:
+                        alt_where.append("LOWER(c.file_stem) LIKE LOWER(?) ESCAPE '\\'")
+                        alt_params.append(f"%{_escape_like(nf)}%")
+                    if scope_clause:
+                        alt_where.append(scope_clause)
+
+                    # Pass 1: strict AND preserving scope_clause & nls_file filter
+                    nls_rows, total_nls_avail = _run_bilingual_nls(alt_where, alt_params, " AND ")
+                    # Pass 2: if scope='all' with options_only=True missed, relax only is_option_file while keeping nls_file
+                    if not nls_rows and scope_norm == "all" and options_only:
+                        relaxed_where = [w for w in alt_where if w != "c.is_option_file = 1"]
+                        nls_rows, total_nls_avail = _run_bilingual_nls(relaxed_where, alt_params, " AND ")
+                    # Pass 3: OR fallback preserving scope_clause & nls_file filter
+                    if not nls_rows:
+                        nls_rows, total_nls_avail = _run_bilingual_nls(alt_where, alt_params, " OR ")
+                    if not nls_rows and scope_norm == "all" and options_only:
+                        relaxed_where = [w for w in alt_where if w != "c.is_option_file = 1"]
+                        nls_rows, total_nls_avail = _run_bilingual_nls(relaxed_where, alt_params, " OR ")
 
         show_related = include_related_docs if include_related_docs is not None else (scope_norm in ("all", "options"))
         related_docs: List[Dict[str, Any]] = []
@@ -876,6 +1133,34 @@ class CatalystDocsDB:
                 for d in doc_res["results"]
             ]
 
+        ctrl_map, ctrl_names = _parse_setting_controllers_meta(meta)
+        enriched_entries: List[Dict[str, Any]] = []
+        for r in nls_rows:
+            r_keys = r.keys()
+            ek = r["entry_kind"] if "entry_kind" in r_keys else ("option" if r["is_option_file"] else "ui")
+            row_ctrl = r["setting_controller"] if "setting_controller" in r_keys else None
+            ctrl, bridge = _resolve_setting_bridge(
+                file_stem=r["file_stem"],
+                nls_key=r["nls_key"],
+                is_option_file=bool(r["is_option_file"]),
+                entry_kind=ek,
+                ctrl_map=ctrl_map,
+                ctrl_names=ctrl_names,
+                row_ctrl=row_ctrl,
+            )
+            entry_dict: Dict[str, Any] = {
+                "file_stem": r["file_stem"],
+                "nls_key": r["nls_key"],
+                "text": r["text"],
+                "entry_kind": ek,
+                "is_option_file": bool(r["is_option_file"]),
+                "setting_controller": ctrl,
+                "automation_bridge": bridge,
+            }
+            if "lang" in r_keys and r["lang"]:
+                entry_dict["lang"] = r["lang"]
+            enriched_entries.append(entry_dict)
+
         out: Dict[str, Any] = {
             "catia_release": meta.get("catia_release", "unknown"),
             "query": q,
@@ -884,16 +1169,7 @@ class CatalystDocsDB:
             "total_nls_matches": len(nls_rows),
             "total_nls_available": total_nls_avail,
             "has_more": total_nls_avail > len(nls_rows),
-            "nls_entries": [
-                {
-                    "file_stem": r["file_stem"],
-                    "nls_key": r["nls_key"],
-                    "text": r["text"],
-                    "entry_kind": r["entry_kind"] if "entry_kind" in r.keys() else ("option" if r["is_option_file"] else "ui"),
-                    "is_option_file": bool(r["is_option_file"]),
-                }
-                for r in nls_rows
-            ],
+            "nls_entries": enriched_entries,
         }
         if show_related:
             out["related_option_docs"] = related_docs
@@ -936,17 +1212,42 @@ class CatalystDocsDB:
         has_is_binary = self._has_column("doc_samples", "is_binary")
 
         cur = self.conn.cursor()
-        where: List[str] = []
-        params: List[Any] = []
+        base_where: List[str] = []
+        base_params: List[Any] = []
+
+        if src_norm in ("doc_samples", "startup"):
+            base_where.append("LOWER(s.source) = ?")
+            base_params.append(src_norm)
+        if ext_norm:
+            base_where.append("LOWER(s.ext) = ?")
+            base_params.append(ext_norm)
+        if mod_norm:
+            base_where.append("LOWER(s.module) LIKE LOWER(?) ESCAPE '\\'")
+            base_params.append(f"%{_escape_like(mod_norm)}%")
+        if has_is_binary and not include_binary:
+            base_where.append("s.is_binary = 0")
+
+        rows: List[sqlite3.Row] = []
+        total_avail = 0
 
         if target_sample:
-            where.append("(s.sample_id = ? COLLATE NOCASE OR s.rel_path = ? COLLATE NOCASE)")
-            params.extend([target_sample, target_sample])
+            where = ["(s.sample_id = ? COLLATE NOCASE OR s.rel_path = ? COLLATE NOCASE)"] + base_where
+            params: List[Any] = [target_sample, target_sample] + base_params
             if not include_content:
                 include_content = True
+            where_sql = f"WHERE {' AND '.join(where)}"
+            sql = f"SELECT s.* FROM doc_samples s {where_sql} ORDER BY s.sample_id ASC LIMIT ?"
+            count_sql = f"SELECT COUNT(*) FROM doc_samples s {where_sql}"
+            cur.execute(sql, params + [clamped])
+            rows = cur.fetchall()
+            if len(rows) < clamped:
+                total_avail = len(rows)
+            else:
+                cur.execute(count_sql, params)
+                total_avail = int(cur.fetchone()[0])
         elif q:
-            fts_q = _format_fts_tokens(q, joiner=" AND ")
-            if not fts_q:
+            fts_and = _format_fts_tokens(q, joiner=" AND ")
+            if not fts_and:
                 return {
                     "catia_release": meta.get("catia_release", "unknown"),
                     "query": q,
@@ -955,43 +1256,98 @@ class CatalystDocsDB:
                     "has_more": False,
                     "results": [],
                 }
-            where.append("doc_samples_fts MATCH ?")
-            params.append(fts_q)
 
-        if src_norm in ("doc_samples", "startup"):
-            where.append("LOWER(s.source) = ?")
-            params.append(src_norm)
-        if ext_norm:
-            where.append("LOWER(s.ext) = ?")
-            params.append(ext_norm)
-        if mod_norm:
-            where.append("LOWER(s.module) LIKE LOWER(?)")
-            params.append(f"%{mod_norm}%")
-        if has_is_binary and not include_binary:
-            where.append("s.is_binary = 0")
+            sample_fts_cols = self._get_table_columns("doc_samples_fts")
+            sample_weight_map = {
+                "module": 4.0,
+                "filename": 10.0,
+                "rel_path": 6.0,
+                "content": 1.0,
+                "camel_tokens": 8.0,
+            }
+            sample_bm25_weights = (
+                ", ".join(str(sample_weight_map.get(col, 1.0)) for col in sample_fts_cols)
+                if sample_fts_cols
+                else "4.0, 10.0, 6.0, 1.0"
+            )
 
-        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
-        if q and not target_sample:
-            sql = f"""
-                SELECT s.*, bm25(doc_samples_fts, 4.0, 10.0, 6.0, 1.0) AS score
-                FROM doc_samples_fts
-                JOIN doc_samples s ON s.id = doc_samples_fts.rowid
-                {where_sql}
-                ORDER BY score ASC
-                LIMIT ?
-            """
-            count_sql = f"SELECT COUNT(*) FROM doc_samples_fts JOIN doc_samples s ON s.id = doc_samples_fts.rowid {where_sql}"
+            def _exec_samples_fts(match_expr: str) -> Tuple[List[sqlite3.Row], int]:
+                if not match_expr:
+                    return [], 0
+                w_parts = ["doc_samples_fts MATCH ?"] + base_where
+                q_params: List[Any] = [match_expr] + base_params
+                w_sql = f"WHERE {' AND '.join(w_parts)}"
+                q_sql = f"""
+                    SELECT s.*, bm25(doc_samples_fts, {sample_bm25_weights}) AS score
+                    FROM doc_samples_fts
+                    JOIN doc_samples s ON s.id = doc_samples_fts.rowid
+                    {w_sql}
+                    ORDER BY score ASC
+                    LIMIT ?
+                """
+                c_sql = f"SELECT COUNT(*) FROM doc_samples_fts JOIN doc_samples s ON s.id = doc_samples_fts.rowid {w_sql}"
+                cur.execute(q_sql, q_params + [clamped])
+                fetched = cur.fetchall()
+                if len(fetched) < clamped:
+                    return fetched, len(fetched)
+                cur.execute(c_sql, q_params)
+                return fetched, int(cur.fetchone()[0])
+
+            rows, total_avail = _exec_samples_fts(fts_and)
+            has_cjk = contains_cjk(q)
+            alt_queries: Optional[List[str]] = None
+
+            if not rows:
+                camel_q = _split_camel_case(q)
+                if camel_q != q:
+                    fts_camel = _format_fts_tokens(camel_q, joiner=" AND ")
+                    if fts_camel and fts_camel != fts_and:
+                        rows, total_avail = _exec_samples_fts(fts_camel)
+
+            # When CJK is present, prioritize bilingual concept expansion (AND) before OR fallback
+            if not rows and has_cjk:
+                alt_queries = expand_bilingual_queries(q)
+                for alt_q in alt_queries:
+                    alt_and = _format_fts_tokens(alt_q, joiner=" AND ")
+                    if alt_and:
+                        rows, total_avail = _exec_samples_fts(alt_and)
+                        if rows:
+                            break
+
+            if not rows and (" AND " in fts_and or _split_camel_case(q) != q):
+                fts_or = _format_fts_tokens(_split_camel_case(q), joiner=" OR ")
+                if fts_or and fts_or != fts_and:
+                    rows, total_avail = _exec_samples_fts(fts_or)
+
+            if not rows:
+                if alt_queries is None:
+                    alt_queries = expand_bilingual_queries(q)
+                if not has_cjk:
+                    for alt_q in alt_queries:
+                        alt_and = _format_fts_tokens(alt_q, joiner=" AND ")
+                        if alt_and:
+                            rows, total_avail = _exec_samples_fts(alt_and)
+                            if rows:
+                                break
+                if not rows:
+                    for alt_q in alt_queries:
+                        alt_or = _format_fts_tokens(alt_q, joiner=" OR ")
+                        alt_and = _format_fts_tokens(alt_q, joiner=" AND ")
+                        if alt_or and alt_or != alt_and:
+                            rows, total_avail = _exec_samples_fts(alt_or)
+                            if rows:
+                                break
         else:
+            where_sql = f"WHERE {' AND '.join(base_where)}" if base_where else ""
             sql = f"SELECT s.* FROM doc_samples s {where_sql} ORDER BY s.sample_id ASC LIMIT ?"
             count_sql = f"SELECT COUNT(*) FROM doc_samples s {where_sql}"
-
-        cur.execute(sql, params + [clamped])
-        rows = cur.fetchall()
-        if len(rows) < clamped:
-            total_avail = len(rows)
-        else:
-            cur.execute(count_sql, params)
-            total_avail = int(cur.fetchone()[0])
+            cur.execute(sql, base_params + [clamped])
+            rows = cur.fetchall()
+            if len(rows) < clamped:
+                total_avail = len(rows)
+            else:
+                cur.execute(count_sql, base_params)
+                total_avail = int(cur.fetchone()[0])
 
         doc_root_loc = resolve_runtime_doc_root(meta)
         install_root_loc = resolve_runtime_install_root(meta)
@@ -1085,15 +1441,27 @@ class CatalystDocsDB:
         conn = self.conn
         cur = conn.cursor()
 
-        # Check if doc_api_links exists; if missing, trigger self-healing builder
+        # Check if doc_api_links exists; if missing, trigger self-healing builder under lock
         cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='doc_api_links'")
         if not cur.fetchone():
-            try:
-                from .linkage_builder import LinkageBuilder
-                builder = LinkageBuilder(docs_db_path=self.db_path)
-                builder.build_linkages()
-            except Exception as e:
-                logger.warning(f"Self-healing LinkageBuilder failed: {e}")
+            with self._linkage_lock:
+                cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='doc_api_links'")
+                if not cur.fetchone():
+                    try:
+                        from .db import resolve_db_path
+                        from .linkage_builder import LinkageBuilder
+
+                        core_db_path = resolve_db_path()
+                        builder = LinkageBuilder(core_db_path=core_db_path, docs_db_path=self.db_path)
+                        builder.build_linkages()
+                    except sqlite3.OperationalError as e:
+                        logger.warning(f"Self-healing LinkageBuilder skipped (readonly/operational error): {e}")
+                        return {"linked_official_docs": [], "linked_sample_scripts": []}
+                    except Exception as e:
+                        logger.warning(f"Self-healing LinkageBuilder failed: {e}")
+                        return {"linked_official_docs": [], "linked_sample_scripts": []}
+            cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='doc_api_links'")
+            if not cur.fetchone():
                 return {"linked_official_docs": [], "linked_sample_scripts": []}
 
         canon_iface = interface_name.strip()
@@ -1153,7 +1521,7 @@ class CatalystDocsDB:
             fname = title or Path(rel_path).name
             if fname and not rel_path.endswith(fname):
                 entry["filename"] = fname
-            base_root = doc_root_loc if "doc_samples" in rel_path or "online" in rel_path else install_root_loc
+            base_root = doc_root_loc if str(ref_id or "").startswith("doc:") else install_root_loc
             if base_root:
                 resolved_fields, ok = _resolve_portable_target(base_root, rel_path)
                 if ok:

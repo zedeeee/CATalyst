@@ -18,7 +18,7 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse, urlunparse
 
 from src.parser.docs_parser import (
@@ -93,7 +93,7 @@ def normalize_http_doc_root(raw: str | Path) -> Optional[str]:
     low_parts = [seg.lower() for seg in path_parts]
     if not low_parts:
         pass
-    elif low_parts[-1] == "online":
+    elif "online" in low_parts:
         pass
     elif low_parts[-1] == "english":
         path_parts.append("online")
@@ -179,8 +179,11 @@ def discover_from_catenv(
     dirs = catenv_dirs if catenv_dirs is not None else _catenv_dirs()
     env_files: List[Path] = []
     for d in dirs:
-        if d.is_dir():
-            env_files.extend(sorted(d.glob("*.txt")))
+        try:
+            if d.is_dir():
+                env_files.extend(sorted(d.glob("*.txt")))
+        except OSError:
+            continue
     if not env_files:
         return None, None
 
@@ -211,20 +214,32 @@ def discover_from_catenv(
             k = k.strip()
             if k == "CATInstallPath":
                 for part in v.split(";"):
-                    cand = normalize_install_root(Path(part.strip())) if part.strip() else None
-                    if cand and (cand / "resources" / "msgcatalog").is_dir():
-                        cand_rel = detect_release_from_path(cand).upper()
-                        install_candidates.append((cand, cand_rel, is_official_env))
+                    raw_part = part.strip()
+                    if not raw_part:
+                        continue
+                    try:
+                        cand = normalize_install_root(Path(raw_part))
+                        if cand and (cand / "resources" / "msgcatalog").is_dir():
+                            cand_rel = detect_release_from_path(cand).upper()
+                            install_candidates.append((cand, cand_rel, is_official_env))
+                    except OSError:
+                        continue
             elif k == "CATDocView":
                 for part in v.split(";"):
-                    cand = normalize_doc_root(Path(part.strip())) if part.strip() else None
-                    if not cand:
+                    raw_part = part.strip()
+                    if not raw_part:
                         continue
-                    has_toc = bool(list(cand.glob("*TOC.xml")))
-                    has_modules = bool(list(cand.glob("*_C2")))
-                    if has_toc or has_modules:
-                        cand_rel = detect_release_from_path(cand).upper()
-                        doc_candidates.append((cand, cand_rel, is_official_env, has_toc))
+                    try:
+                        cand = normalize_doc_root(Path(raw_part))
+                        if not cand:
+                            continue
+                        has_toc = bool(list(cand.glob("*TOC.xml")))
+                        has_modules = bool(list(cand.glob("*_C2")))
+                        if has_toc or has_modules:
+                            cand_rel = detect_release_from_path(cand).upper()
+                            doc_candidates.append((cand, cand_rel, is_official_env, has_toc))
+                    except OSError:
+                        continue
 
     def _matches_release(cand_rel: str, expected_rel: str) -> bool:
         if not expected_rel or expected_rel == "UNKNOWN":
@@ -341,6 +356,93 @@ def resolve_chm_path(
     return None
 
 
+def _probe_default_doc_root(base: Path, release_hint: str) -> Optional[Path]:
+    rel = release_hint.strip().upper()
+    if rel and rel != "UNKNOWN":
+        norm = normalize_doc_root(base / f"{rel}doc")
+        if norm:
+            return norm
+    for cand in sorted(base.glob("B*doc"), reverse=True):
+        norm = normalize_doc_root(cand)
+        if norm:
+            return norm
+    return None
+
+
+def _probe_default_install_root(base: Path, release_hint: str) -> Optional[Path]:
+    rel = release_hint.strip().upper()
+    if rel and rel != "UNKNOWN":
+        norm = normalize_install_root(base / rel)
+        if norm and (norm / "resources" / "msgcatalog").is_dir():
+            return norm
+    for cand in sorted(base.glob("B*"), reverse=True):
+        if cand.name.lower().endswith("doc"):
+            continue
+        norm = normalize_install_root(cand)
+        if norm and (norm / "resources" / "msgcatalog").is_dir():
+            return norm
+    return None
+
+
+def _resolve_root_common(
+    *,
+    explicit: Optional[str | Path],
+    env_var: str,
+    config_key: str,
+    legacy_meta_path: str,
+    release_hint: str,
+    config_path: Optional[Path],
+    catenv_dirs: Optional[List[Path]],
+    normalizer: Callable[[Optional[Path]], Optional[Path]],
+    http_normalizer: Optional[Callable[[str | Path], Optional[str]]],
+    catenv_index: int,
+    default_probe: Callable[[Path, str], Optional[Path]],
+    allow_http: bool,
+) -> Optional[Union[Path, str]]:
+    """Shared 5-tier resolver skeleton for doc_root and install_root (local/SMB/HTTP)."""
+
+    def _try_candidate(raw_val: Optional[str | Path], *, permit_http: bool) -> Optional[Union[Path, str]]:
+        if not raw_val:
+            return None
+        if permit_http and http_normalizer is not None and is_http_url(raw_val):
+            return http_normalizer(raw_val)
+        return normalizer(parse_user_path(raw_val))
+
+    # Tier 1: Explicit arg or MCP env var
+    resolved = _try_candidate(explicit, permit_http=allow_http)
+    if resolved:
+        return resolved
+
+    env_val = os.environ.get(env_var, "").strip()
+    resolved = _try_candidate(env_val, permit_http=allow_http)
+    if resolved:
+        return resolved
+
+    # Tier 2: Machine-local dist/local/paths.json
+    local_cfg = load_local_paths_config(config_path)
+    resolved = _try_candidate(local_cfg.get(config_key), permit_http=allow_http)
+    if resolved:
+        return resolved
+
+    # Legacy DB metadata fallback (schema v1 compatibility)
+    resolved = _try_candidate(legacy_meta_path, permit_http=False)
+    if resolved:
+        return resolved
+
+    # Tier 3: Official Dassault CATEnv
+    catenv_pair = discover_from_catenv(release_hint=release_hint, catenv_dirs=catenv_dirs)
+    if catenv_pair[catenv_index]:
+        return catenv_pair[catenv_index]
+
+    # Tier 4: Standard default install directory (Windows only)
+    if os.name == "nt":
+        base = Path(r"C:\Program Files\Dassault Systemes")
+        if base.is_dir():
+            return default_probe(base, release_hint)
+
+    return None
+
+
 def resolve_doc_root(
     explicit: Optional[str | Path] = None,
     release_hint: str = "",
@@ -349,50 +451,21 @@ def resolve_doc_root(
     catenv_dirs: Optional[List[Path]] = None,
 ) -> Optional[Path]:
     """5-tier resolution for CATIA offline documentation online directory."""
-    # Tier 1: Explicit arg or MCP env var
-    if explicit:
-        norm = normalize_doc_root(parse_user_path(explicit))
-        if norm:
-            return norm
-    env_val = os.environ.get("CATALYST_DOC_ROOT", "").strip()
-    if env_val:
-        norm = normalize_doc_root(parse_user_path(env_val))
-        if norm:
-            return norm
-
-    # Tier 2: Machine-local dist/local/paths.json
-    local_cfg = load_local_paths_config(config_path)
-    if local_cfg.get("doc_root"):
-        norm = normalize_doc_root(parse_user_path(local_cfg["doc_root"]))
-        if norm:
-            return norm
-
-    # Legacy DB metadata fallback (schema v1 compatibility)
-    if legacy_meta_path:
-        norm = normalize_doc_root(parse_user_path(legacy_meta_path))
-        if norm:
-            return norm
-
-    # Tier 3: Official Dassault CATEnv (CATDocView)
-    env_doc, _ = discover_from_catenv(release_hint=release_hint, catenv_dirs=catenv_dirs)
-    if env_doc:
-        return env_doc
-
-    # Tier 4: Standard default install directory (Windows only)
-    if os.name == "nt":
-        base = Path(r"C:\Program Files\Dassault Systemes")
-        if base.is_dir():
-            rel = release_hint.strip().upper()
-            if rel and rel != "UNKNOWN":
-                norm = normalize_doc_root(base / f"{rel}doc")
-                if norm:
-                    return norm
-            for cand in sorted(base.glob("B*doc"), reverse=True):
-                norm = normalize_doc_root(cand)
-                if norm:
-                    return norm
-
-    return None
+    res = _resolve_root_common(
+        explicit=explicit,
+        env_var="CATALYST_DOC_ROOT",
+        config_key="doc_root",
+        legacy_meta_path=legacy_meta_path,
+        release_hint=release_hint,
+        config_path=config_path,
+        catenv_dirs=catenv_dirs,
+        normalizer=normalize_doc_root,
+        http_normalizer=None,
+        catenv_index=0,
+        default_probe=_probe_default_doc_root,
+        allow_http=False,
+    )
+    return res if isinstance(res, Path) else None
 
 
 def resolve_install_root(
@@ -403,47 +476,21 @@ def resolve_install_root(
     catenv_dirs: Optional[List[Path]] = None,
 ) -> Optional[Path]:
     """5-tier resolution for CATIA win_b64 installation directory."""
-    if explicit:
-        norm = normalize_install_root(parse_user_path(explicit))
-        if norm:
-            return norm
-    env_val = os.environ.get("CATALYST_INSTALL_ROOT", "").strip()
-    if env_val:
-        norm = normalize_install_root(parse_user_path(env_val))
-        if norm:
-            return norm
-
-    local_cfg = load_local_paths_config(config_path)
-    if local_cfg.get("install_root"):
-        norm = normalize_install_root(parse_user_path(local_cfg["install_root"]))
-        if norm:
-            return norm
-
-    if legacy_meta_path:
-        norm = normalize_install_root(parse_user_path(legacy_meta_path))
-        if norm:
-            return norm
-
-    _, env_install = discover_from_catenv(release_hint=release_hint, catenv_dirs=catenv_dirs)
-    if env_install:
-        return env_install
-
-    if os.name == "nt":
-        base = Path(r"C:\Program Files\Dassault Systemes")
-        if base.is_dir():
-            rel = release_hint.strip().upper()
-            if rel and rel != "UNKNOWN":
-                norm = normalize_install_root(base / rel)
-                if norm and (norm / "resources" / "msgcatalog").is_dir():
-                    return norm
-            for cand in sorted(base.glob("B*"), reverse=True):
-                if cand.name.lower().endswith("doc"):
-                    continue
-                norm = normalize_install_root(cand)
-                if norm and (norm / "resources" / "msgcatalog").is_dir():
-                    return norm
-
-    return None
+    res = _resolve_root_common(
+        explicit=explicit,
+        env_var="CATALYST_INSTALL_ROOT",
+        config_key="install_root",
+        legacy_meta_path=legacy_meta_path,
+        release_hint=release_hint,
+        config_path=config_path,
+        catenv_dirs=catenv_dirs,
+        normalizer=normalize_install_root,
+        http_normalizer=None,
+        catenv_index=1,
+        default_probe=_probe_default_install_root,
+        allow_http=False,
+    )
+    return res if isinstance(res, Path) else None
 
 
 def resolve_doc_root_location(
@@ -457,39 +504,19 @@ def resolve_doc_root_location(
     Runtime 5-tier doc root resolver supporting local filesystem (default), Samba UNC, and optional HTTP(S) URL.
     Returns Path for local/SMB filesystem directories, str for http(s):// base URLs, or None.
     """
-    # Tier 1: Explicit arg or MCP env var
-    if explicit:
-        if is_http_url(explicit):
-            return normalize_http_doc_root(explicit)
-        norm = normalize_doc_root(parse_user_path(explicit))
-        if norm:
-            return norm
-
-    env_val = os.environ.get("CATALYST_DOC_ROOT", "").strip()
-    if env_val:
-        if is_http_url(env_val):
-            return normalize_http_doc_root(env_val)
-        norm = normalize_doc_root(parse_user_path(env_val))
-        if norm:
-            return norm
-
-    # Tier 2: Machine-local dist/local/paths.json
-    local_cfg = load_local_paths_config(config_path)
-    if local_cfg.get("doc_root"):
-        cfg_val = local_cfg["doc_root"]
-        if is_http_url(cfg_val):
-            return normalize_http_doc_root(cfg_val)
-        norm = normalize_doc_root(parse_user_path(cfg_val))
-        if norm:
-            return norm
-
-    # Tiers 3-4: Legacy metadata, CATEnv, and standard local directories
-    return resolve_doc_root(
-        explicit=None,
-        release_hint=release_hint,
+    return _resolve_root_common(
+        explicit=explicit,
+        env_var="CATALYST_DOC_ROOT",
+        config_key="doc_root",
         legacy_meta_path=legacy_meta_path,
+        release_hint=release_hint,
         config_path=config_path,
         catenv_dirs=catenv_dirs,
+        normalizer=normalize_doc_root,
+        http_normalizer=normalize_http_doc_root,
+        catenv_index=0,
+        default_probe=_probe_default_doc_root,
+        allow_http=True,
     )
 
 
@@ -504,34 +531,17 @@ def resolve_install_root_location(
     Runtime 5-tier install root resolver supporting local filesystem (default), Samba UNC, and optional HTTP(S) URL.
     Returns Path for local/SMB filesystem directories, str for http(s):// base URLs, or None.
     """
-    if explicit:
-        if is_http_url(explicit):
-            return normalize_http_install_root(explicit)
-        norm = normalize_install_root(parse_user_path(explicit))
-        if norm:
-            return norm
-
-    env_val = os.environ.get("CATALYST_INSTALL_ROOT", "").strip()
-    if env_val:
-        if is_http_url(env_val):
-            return normalize_http_install_root(env_val)
-        norm = normalize_install_root(parse_user_path(env_val))
-        if norm:
-            return norm
-
-    local_cfg = load_local_paths_config(config_path)
-    if local_cfg.get("install_root"):
-        cfg_val = local_cfg["install_root"]
-        if is_http_url(cfg_val):
-            return normalize_http_install_root(cfg_val)
-        norm = normalize_install_root(parse_user_path(cfg_val))
-        if norm:
-            return norm
-
-    return resolve_install_root(
-        explicit=None,
-        release_hint=release_hint,
+    return _resolve_root_common(
+        explicit=explicit,
+        env_var="CATALYST_INSTALL_ROOT",
+        config_key="install_root",
         legacy_meta_path=legacy_meta_path,
+        release_hint=release_hint,
         config_path=config_path,
         catenv_dirs=catenv_dirs,
+        normalizer=normalize_install_root,
+        http_normalizer=normalize_http_install_root,
+        catenv_index=1,
+        default_probe=_probe_default_install_root,
+        allow_http=True,
     )

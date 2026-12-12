@@ -25,5 +25,86 @@
     "summary": "外部关联源文件在同步前必须确保未被独占锁定，且文本格式必须严格采用 Windows CRLF 换行。",
     "detail": "若外部 Excel 文件被其他进程独占打开，调用 Synchronize() 会导致 CATIA COM 进程无限期挂起；若为外部文本表 (.txt)，若使用 Unix LF 换行，Synchronize() 不会报错但会静默丢弃所有新增配置行。",
     "safe_pattern": "with open(txt_path, 'w', encoding='gbk', newline='\\r\\n') as f:\n    f.write(content)\ndesign_table.Synchronize()"
+  },
+  {
+    "interface": "Application",
+    "member": "DisplayFileAlerts",
+    "severity": "HIGH",
+    "category": "RUNTIME_ENVIRONMENT",
+    "summary": "批处理自动化必须先设为 False 并在 finally 中恢复，否则文件覆写/断链弹窗将导致 COM 进程永久死锁。",
+    "detail": "当 DisplayFileAlerts 为 True 时，CATIA 在 SaveAs 覆写同名文件、Open 遇到缺失链接或 Close 未保存文档时会弹出模态交互对话框。外部 Python COM 调用无法响应模态框，会无限期阻塞或触发 RPC_E_CALL_REJECTED (-2147418111)。",
+    "safe_pattern": "prev_alerts = catia.DisplayFileAlerts\ncatia.DisplayFileAlerts = False\ntry:\n    doc.SaveAs(target_path)\nfinally:\n    catia.DisplayFileAlerts = prev_alerts"
+  },
+  {
+    "interface": "Product",
+    "member": "ApplyWorkMode",
+    "severity": "HIGH",
+    "category": "PRECONDITION_REQUIRED",
+    "summary": "开启 Cache Mode 时访问子零件 Part 或 ReferenceProduct 前，必须先调用 ApplyWorkMode(1) 切入 DESIGN_MODE。",
+    "detail": "在 CATIA 缓存模式（Visualization Mode）下，装配体子节点仅加载 CGR 轻量化几何，直接访问 sub_product.ReferenceProduct.Parent.Part 会抛 COM 异常或无法解析真实文档。需先在父级或目标 Product 上调用 ApplyWorkMode(1)（CatWorkModeType.DESIGN_MODE = 1）。",
+    "safe_pattern": "root_product.ApplyWorkMode(1)  # 1 = DESIGN_MODE (CatWorkModeType)\npart_doc = sub_product.ReferenceProduct.Parent\npart = part_doc.Part"
+  },
+  {
+    "interface": "Document",
+    "member": "ExportData",
+    "severity": "HIGH",
+    "category": "CONTRACT_VIOLATION",
+    "summary": "目标导出文件若已存在，ExportData 不会静默覆写而会直接抛出 COM 异常（或弹窗阻塞），调用前必须先删除或改名。",
+    "detail": "Document.ExportData(fileName, format) 在目标路径已存在同名文件时，即使 DisplayFileAlerts = False 也常直接抛 E_FAIL；且部分格式（如 stp/igs）受目标目录权限与只读属性影响。调用前必须确保父目录存在并清理已存在的目标文件。",
+    "safe_pattern": "if os.path.exists(out_path):\n    os.remove(out_path)\ndoc.ExportData(out_path, 'stp')"
+  },
+  {
+    "interface": "Selection",
+    "member": "Search",
+    "severity": "MEDIUM",
+    "category": "LOCALIZATION_DEPENDENCY",
+    "summary": "Search 查询字符串严禁使用本地化界面名词（如中文“凸台”），必须使用语言无关的内部工作台前缀与类型名。",
+    "detail": "Selection.Search 的交互式录制语句常包含当前 CATIA UI 语言的类型名称，跨语言环境运行会静默返回 0 个匹配对象或报语法错误。必须使用内部工作台前缀 + 英文类型名 + 作用域（如 CATPrtSearch.Pad,all 或 Topology.Face,sel）。",
+    "safe_pattern": "sel = part_doc.Selection\nsel.Clear()\nsel.Search('CATPrtSearch.Pad,all')"
+  },
+  {
+    "interface": "Part",
+    "member": "InWorkObject",
+    "severity": "HIGH",
+    "category": "PRECONDITION_REQUIRED",
+    "summary": "通过 ShapeFactory / HybridShapeFactory 创建特征前，必须先将 Part.InWorkObject 显式设为目标 Body 或 HybridBody。",
+    "detail": "CATIA 特征工厂默认将新实体特征插入当前 InWorkObject 所在节点。若未显式切换，特征可能被错误挂入上一个活动几何集、草图或其他 Body，甚至导致布尔/实体创建抛 COM 异常。",
+    "safe_pattern": "part.InWorkObject = part.MainBody\npad = part.ShapeFactory.AddNewPad(sketch, 20.0)\npart.UpdateObject(pad)"
+  },
+  {
+    "interface": "Part",
+    "member": "UpdateObject",
+    "severity": "MEDIUM",
+    "category": "PERFORMANCE_AND_STABILITY",
+    "summary": "循环修改或创建单个特征时优先调用 Part.UpdateObject(feature) 局部更新，避免频繁全树 Part.Update() 导致耗时暴增或无关特征报错中断。",
+    "detail": "大型参数化模型中全树 Part.Update() 会触发整棵特征树重算；若树上存在无关的历史警告/失效特征，全树 Update 会直接抛出 COM 异常中断脚本，而 UpdateObject(target_feature) 仅更新目标对象及其必要前置依赖。",
+    "safe_pattern": "pad = part.ShapeFactory.AddNewPad(sketch, 20.0)\npart.UpdateObject(pad)"
+  },
+  {
+    "interface": "VisPropertySet",
+    "member": "SetRealColor",
+    "severity": "MEDIUM",
+    "category": "CONTRACT_VIOLATION",
+    "summary": "VisPropertySet 仅对当前 Selection 生效，且第 4 参数 iInheritance (0/1) 决定是否向下继承覆盖子节点颜色。",
+    "detail": "调用 SetRealColor(r, g, b, iInheritance) 前必须先清空并向 Selection 添加目标对象，否则会误改残留选中对象或静默无效；对 Body/Product 着色时，iInheritance=1 表示强制子特征继承该颜色，iInheritance=0 表示仅当前层生效（不覆盖子特征自有颜色）。",
+    "safe_pattern": "sel = part_doc.Selection\nsel.Clear()\nsel.Add(target_body)\nsel.VisProperties.SetRealColor(255, 0, 0, 1)\nsel.Clear()"
+  },
+  {
+    "interface": "CatalogDocument",
+    "member": "CreateCatalogFromLibrary",
+    "severity": "HIGH",
+    "category": "PYWIN32_DISPATCH_CAST",
+    "summary": "pywin32 early-binding (gen_py) 常将 CatalogDocument 强转为基类 Document，访问专有方法前必须用 dynamic.Dispatch(doc._oleobj_) 绕过。",
+    "detail": "通过 Documents.Add('CatalogDocument') 或 Documents.Open(...) 返回的 COM 对象在启用 gen_py 静态绑定时类型为基类 Document，直接调用 CreateCatalogFromLibrary / CreateCatalogFromcsv 会抛出 AttributeError。必须通过 win32com.client.dynamic.Dispatch(doc._oleobj_)（或 CatiaClient.dynamic_dispatch(doc)）切换为动态晚绑定。",
+    "safe_pattern": "doc = catia.Documents.Add('CatalogDocument')\ncat_doc = win32com.client.dynamic.Dispatch(doc._oleobj_)\ncat_doc.CreateCatalogFromLibrary(lib_path, out_catalog_path)"
+  },
+  {
+    "interface": "DesignTable",
+    "member": "AddAssociation",
+    "severity": "HIGH",
+    "category": "PYWIN32_DISPATCH_CAST",
+    "summary": "从 Relations.Item(i) 取出的 DesignTable 在 pywin32 gen_py 下常被强转为基类 Relation，调用 AddAssociation 前必须用 dynamic.Dispatch(dt._oleobj_) 绕过。",
+    "detail": "Part.Relations.Item(i) 在 IDL 中返回基类 Relation，启用 pywin32 early-binding 后直接访问 DesignTable 专有方法 AddAssociation / Synchronize / ConfigurationsNb 会触发 AttributeError。必须经 win32com.client.dynamic.Dispatch(dt._oleobj_)（或 CatiaClient.dynamic_dispatch(dt)）还原动态接口。",
+    "safe_pattern": "dt_dyn = win32com.client.dynamic.Dispatch(dt._oleobj_)\ndt_dyn.AddAssociation(param, col_name)"
   }
 ]

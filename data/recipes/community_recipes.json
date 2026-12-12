@@ -54,18 +54,18 @@
     "interface_name": "Part",
     "title": "计算当前零件在主坐标系下的最小外接包围盒 (Bounding Box)",
     "workbench": "PartDesign",
-    "tags": "bounding-box,measure,inertia,dimensions,part",
+    "tags": "bounding-box,extremum,measure,spa,dimensions,part",
     "provenance": {
-      "source_type": "forum_thread",
-      "source_url": "https://www.coe.org/p/fo/et/thread=26500",
-      "source_ref": "COE Forum Thread #26500: GetPointsEnvelope Bounding Box Measurement",
-      "author": "COE CAD Developers",
-      "license": "MIT / Public Domain",
-      "original_language": "VBA",
-      "verified_date": "2026-08-29"
+      "source_type": "official_verified",
+      "source_url": "https://www.3ds.com/support/documentation/",
+      "source_ref": "CATIA V5 SpaceAnalysis (SPAWorkbench/Measurable) & GSD (HybridShapeExtremum) Automation",
+      "author": "CATalyst Curated",
+      "license": "MIT",
+      "original_language": "Python",
+      "verified_date": "2026-12-12"
     },
-    "description": "通过 Measurable 接口或者 SPAWorkbench 分析整个 Part 的三维极值坐标 (Xmin, Xmax, Ymin, Ymax, Zmin, Zmax) 计算包围盒尺寸。",
-    "code": "import win32com.client\n\ndef get_part_bounding_box():\n    catia = win32com.client.Dispatch('CATIA.Application')\n    part_doc = catia.ActiveDocument\n    spa = part_doc.GetWorkbench('SPAWorkbench')\n    part = part_doc.Part\n    \n    # 对主几何体进行测量分析\n    measurable = spa.GetMeasurable(part.MainBody)\n    # 提取包围盒三维尺寸\n    # 注意：win32com 返回的 safe_array 可以通过 list 直接解构\n    coord_points = [0.0] * 6\n    # 返回格式: (Xmin, Ymin, Zmin, Xmax, Ymax, Zmax)\n    try:\n        res = measurable.GetPointsEnvelope(coord_points)\n        dx = res[3] - res[0]\n        dy = res[4] - res[1]\n        dz = res[5] - res[2]\n        return {'dx': dx, 'dy': dy, 'dz': dz, 'bbox_raw': res}\n    except Exception as e:\n        return {'error': str(e)}"
+    "description": "通过 HybridShapeFactory.AddNewDirectionByCoord 与 AddNewExtremum 沿 X/Y/Z 轴创建极值点，结合 SPAWorkbench.GetMeasurable 与 Measurable.GetPoint 读取坐标并计算包围盒尺寸，最后清理临时几何图形集。",
+    "code": "import win32com.client\n\ndef get_part_bounding_box():\n    catia = win32com.client.Dispatch('CATIA.Application')\n    part_doc = catia.ActiveDocument\n    part = part_doc.Part\n    spa = part_doc.GetWorkbench('SPAWorkbench')\n    hs_factory = part.HybridShapeFactory\n\n    target_ref = part.CreateReferenceFromObject(part.MainBody)\n    temp_hb = part.HybridBodies.Add()\n    temp_hb.Name = '_Temp_BBox_Extremum'\n\n    try:\n        axes = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))\n        mins, maxs = [], []\n        for idx, (dx, dy, dz) in enumerate(axes):\n            direction = hs_factory.AddNewDirectionByCoord(dx, dy, dz)\n            ext_min = hs_factory.AddNewExtremum(target_ref, direction, 0)\n            ext_max = hs_factory.AddNewExtremum(target_ref, direction, 1)\n            temp_hb.AppendHybridShape(ext_min)\n            temp_hb.AppendHybridShape(ext_max)\n            part.Update()\n            pt_min = spa.GetMeasurable(part.CreateReferenceFromObject(ext_min)).GetPoint([0.0, 0.0, 0.0])\n            pt_max = spa.GetMeasurable(part.CreateReferenceFromObject(ext_max)).GetPoint([0.0, 0.0, 0.0])\n            mins.append(pt_min[idx])\n            maxs.append(pt_max[idx])\n\n        return {\n            'xmin': mins[0], 'ymin': mins[1], 'zmin': mins[2],\n            'xmax': maxs[0], 'ymax': maxs[1], 'zmax': maxs[2],\n            'dx': maxs[0] - mins[0], 'dy': maxs[1] - mins[1], 'dz': maxs[2] - mins[2],\n        }\n    finally:\n        sel = part_doc.Selection\n        sel.Clear()\n        sel.Add(temp_hb)\n        sel.Delete()"
   },
   {
     "interface_name": "HybridShapeExtract",
@@ -81,8 +81,8 @@
       "original_language": "CATScript",
       "verified_date": "2026-08-29"
     },
-    "description": "使用 HybridShapeFactory 创建 Boundary / Extract 特征提取曲面边界并测量其展开周长。",
-    "code": "import win32com.client\n\ndef extract_and_measure_surface_boundary(surface_feature_name: str):\n    catia = win32com.client.Dispatch('CATIA.Application')\n    part = catia.ActiveDocument.Part\n    hs_factory = part.HybridShapeFactory\n    spa = catia.ActiveDocument.GetWorkbench('SPAWorkbench')\n    \n    # 查找目标曲面特征\n    hb = part.HybridBodies.Item(1)\n    surface = hb.HybridShapes.Item(surface_feature_name)\n    \n    # 创建边界特征 (1 = Complete boundary)\n    boundary = hs_factory.AddNewBoundary(1, part.CreateReferenceFromObject(surface))\n    hb.AppendHybridShape(boundary)\n    part.Update()\n    \n    # 测量边界总长度\n    measurable = spa.GetMeasurable(part.CreateReferenceFromObject(boundary))\n    length_mm = measurable.Length\n    print(f'Boundary Length: {length_mm:.2f} mm')\n    return length_mm"
+    "description": "使用 HybridShapeFactory.AddNewBoundaryOfSurface 提取曲面完整边界并测量其展开周长。",
+    "code": "import win32com.client\n\ndef extract_and_measure_surface_boundary(surface_feature_name: str):\n    catia = win32com.client.Dispatch('CATIA.Application')\n    part = catia.ActiveDocument.Part\n    hs_factory = part.HybridShapeFactory\n    spa = catia.ActiveDocument.GetWorkbench('SPAWorkbench')\n    \n    # 查找目标曲面特征\n    hb = part.HybridBodies.Item(1)\n    surface = hb.HybridShapes.Item(surface_feature_name)\n    \n    # 创建曲面完整边界特征\n    boundary = hs_factory.AddNewBoundaryOfSurface(part.CreateReferenceFromObject(surface))\n    hb.AppendHybridShape(boundary)\n    part.Update()\n    \n    # 测量边界总长度\n    measurable = spa.GetMeasurable(part.CreateReferenceFromObject(boundary))\n    length_mm = measurable.Length\n    print(f'Boundary Length: {length_mm:.2f} mm')\n    return length_mm"
   },
   {
     "interface_name": "DrawingDocument",
@@ -133,7 +133,8 @@
       "verified_date": "2026-11-18"
     },
     "description": "对于未暴露 COM SettingController 的 Tools->Options 设置（如 CatalogOption.CATSettings），可使用达索原厂 CLI 工具 CATBatGenXMLSet / CATBatImpXMLSet 导出标准 XML、修改属性后回写并二次导出验证。关键实测属性：CatalogOption 中 ResolvedComponentsMode=0 为 Standard Behavior，FavoriteCatalog 与 FavoriteCatalogDocEnv 按分号对齐（支持 CATDLN://）。注意 DLNames.CATSettings 需改用 CATSysDLExport；修改需重启 CATIA 生效。",
-    "code": "import subprocess\nfrom pathlib import Path\nimport win32com.client\n\ndef roundtrip_catsettings_xml(catstart_exe: str, env_name: str, env_dir: str, out_dir: str, repo_name: str = 'CatalogOption'):\n    # 1. Export .CATSettings to XML via CATBatGenXMLSet\n    Path(out_dir).mkdir(parents=True, exist_ok=True)\n    subprocess.run([\n        catstart_exe, '-run', f'CATBatGenXMLSet.exe \"{out_dir}\" {repo_name}',\n        '-env', env_name, '-direnv', env_dir, '-nowindow'\n    ], check=True)\n    xml_file = Path(out_dir) / f'{repo_name}.xml'\n    # 2. After editing XML (e.g. ResolvedComponentsMode=0, FavoriteCatalog), import back:\n    subprocess.run([\n        catstart_exe, '-run', f'CATBatImpXMLSet.exe \"{xml_file}\"',\n        '-env', env_name, '-direnv', env_dir, '-nowindow'\n    ], check=True)\n    # 3. For COM-exposed repositories, SettingControllers remains available via win32com\n    _ = win32com.client.Dispatch\n    return xml_file"
+    "execution_mode": "batch",
+    "code": "import subprocess\nfrom pathlib import Path\n\ndef roundtrip_catsettings_xml(catstart_exe: str, env_name: str, env_dir: str, out_dir: str, repo_name: str = 'CatalogOption'):\n    # 1. Export .CATSettings to XML via CATBatGenXMLSet\n    Path(out_dir).mkdir(parents=True, exist_ok=True)\n    subprocess.run([\n        catstart_exe, '-run', f'CATBatGenXMLSet.exe \"{out_dir}\" {repo_name}',\n        '-env', env_name, '-direnv', env_dir, '-nowindow'\n    ], check=True)\n    xml_file = Path(out_dir) / f'{repo_name}.xml'\n    # 2. After editing XML (e.g. ResolvedComponentsMode=0, FavoriteCatalog), import back:\n    subprocess.run([\n        catstart_exe, '-run', f'CATBatImpXMLSet.exe \"{xml_file}\"',\n        '-env', env_name, '-direnv', env_dir, '-nowindow'\n    ], check=True)\n    return xml_file"
   },
   {
     "interface_name": "DesignTable",
@@ -184,7 +185,8 @@
       "verified_date": "2026-11-18"
     },
     "description": "按标准件生命周期分三模入库：1) 不可改参固定成品（电机/接插件）直接普通 .CATPart 入库，装配共享只读母件；2) 纯离散规格件（螺栓/轴承）用 Unresolved Part Family + 唯一 PartNumber 列，ResolvedComponentsMode=0 时自动按 New from 生成独立件；3) 入装配后仍需改工况自由度的参数化模板（如弹簧角度/脚长）必须走 PKT Document Template + Save in catalog（GUI-only 无创建 COM API），双击填参生成全新 UUID 实例且保留内部公式与发布元素。",
-    "code": "import win32com.client\n\ndef select_catalog_storage_mode(tunable_after_insert: bool, table_driven_specs: bool) -> str:\n    # Mode 3: Tunable parametric template -> PKT Document Template + Save in catalog (GUI-only creation)\n    if tunable_after_insert:\n        return 'PKT_DOCUMENT_TEMPLATE'\n    # Mode 2: Pure discrete spec table -> Unresolved Part Family (ResolvedComponentsMode=0 -> New from)\n    if table_driven_specs:\n        return 'UNRESOLVED_PART_FAMILY'\n    # Mode 1: Fixed bought/standard part -> Standard .CATPart component (shared read-only reference)\n    _ = win32com.client.Dispatch\n    return 'DIRECT_COMPONENT_REFERENCE'"
+    "execution_mode": "decision",
+    "code": "def select_catalog_storage_mode(tunable_after_insert: bool, table_driven_specs: bool) -> str:\n    # Mode 3: Tunable parametric template -> PKT Document Template + Save in catalog (GUI-only creation)\n    if tunable_after_insert:\n        return 'PKT_DOCUMENT_TEMPLATE'\n    # Mode 2: Pure discrete spec table -> Unresolved Part Family (ResolvedComponentsMode=0 -> New from)\n    if table_driven_specs:\n        return 'UNRESOLVED_PART_FAMILY'\n    # Mode 1: Fixed bought/standard part -> Standard .CATPart component (shared read-only reference)\n    return 'DIRECT_COMPONENT_REFERENCE'"
   },
   {
     "interface_name": "Material",

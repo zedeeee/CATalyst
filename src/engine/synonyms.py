@@ -38,7 +38,22 @@ _CAD_SYNONYMS: Dict[str, List[str]] = {
     "扫掠": ["Sweep", "HybridShapeSweep"],
     "接合": ["Assemble", "HybridShapeAssemble", "Join"],
     "修剪": ["Trim", "HybridShapeTrim"],
-    "分割": ["Split", "HybridShapeSplit"],
+    "裁剪": ["Trim", "HybridShapeTrim", "AddNewTrim"],
+    "分割": ["Split", "HybridShapeSplit", "AddNewSplit"],
+    "拔模": ["Draft", "AddNewDraft", "DraftDomain"],
+    "抽壳": ["Shell", "AddNewShell"],
+    "布尔": ["Boolean", "AddNewAdd", "AddNewRemove", "AddNewIntersect", "AddNewAssemble"],
+    "发布": ["Publication", "Publications", "Valuation"],
+    "矩形阵列": ["RectPattern", "AddNewRectPattern"],
+    "圆形阵列": ["CircPattern", "AddNewCircPattern"],
+    "阵列": ["Pattern", "RectPattern", "CircPattern", "UserPattern"],
+    "镜像": ["Mirror", "Symmetry", "AddNewMirror", "AddNewSymmetry", "HybridShapeSymmetry"],
+    "加强筋": ["Stiffener", "AddNewStiffener"],
+    "筋": ["Rib", "AddNewRib", "Stiffener"],
+    "肋": ["Rib", "AddNewRib"],
+    "开槽": ["Slot", "AddNewSlot", "Groove"],
+    "槽": ["Slot", "AddNewSlot", "Groove"],
+    "偏移": ["Offset", "HybridShapeOffset", "AddNewOffset"],
     "装配": ["Product", "Products", "Assembly", "Constraint"],
     "约束": ["Constraint", "Constraints", "Coincidence"],
     "零件": ["Part", "PartDocument", "PartNumber"],
@@ -69,6 +84,23 @@ _CAD_SYNONYMS: Dict[str, List[str]] = {
     "step": ["stp", "ExportData", "STEP"],
     "bom": ["Product", "PartNumber", "Inertia"],
     "transparency": ["Transparency", "RenderingMaterial", "Material"],
+    "boolean": ["AddNewAdd", "AddNewRemove", "AddNewIntersect", "AddNewAssemble"],
+    "pattern": ["RectPattern", "CircPattern", "UserPattern"],
+    "rectpattern": ["RectPattern", "AddNewRectPattern"],
+    "circpattern": ["CircPattern", "AddNewCircPattern"],
+    "mirror": ["Mirror", "Symmetry", "AddNewMirror", "HybridShapeSymmetry"],
+    "symmetry": ["Symmetry", "Mirror", "HybridShapeSymmetry"],
+    "draft": ["Draft", "AddNewDraft", "DraftDomain"],
+    "shell": ["Shell", "AddNewShell"],
+    "publication": ["Publication", "Publications"],
+    "chamfer": ["Chamfer", "AddNewChamfer"],
+    "fillet": ["Fillet", "EdgeFillet", "AddNewEdgeFillet"],
+    "rib": ["Rib", "AddNewRib"],
+    "slot": ["Slot", "AddNewSlot"],
+    "stiffener": ["Stiffener", "AddNewStiffener"],
+    "offset": ["Offset", "HybridShapeOffset", "AddNewOffset"],
+    "trim": ["Trim", "HybridShapeTrim"],
+    "split": ["Split", "HybridShapeSplit"],
 }
 
 _SORTED_SYN_KEYS = sorted(_CAD_SYNONYMS.keys(), key=len, reverse=True)
@@ -90,6 +122,7 @@ def expand_bilingual_queries(query: str, max_variants: int = 4) -> List[str]:
     low = raw.lower()
     matched_groups: List[List[str]] = []
     consumed_spans: List[tuple[int, int]] = []
+    matched_ascii_keys: set[str] = set()
 
     for key in _SORTED_SYN_KEYS:
         key_low = key.lower()
@@ -110,34 +143,48 @@ def expand_bilingual_queries(query: str, max_variants: int = 4) -> List[str]:
             continue
         consumed_spans.append(span)
         matched_groups.append(_CAD_SYNONYMS[key])
+        if key.isascii():
+            matched_ascii_keys.add(key_low)
 
     if not matched_groups:
         return []
 
-    # Also carry over any existing ASCII identifiers typed alongside Chinese (e.g., "导出 step" -> "step")
+    # Carry over ASCII identifiers typed alongside Chinese/aliases, excluding ASCII alias keys
+    # that already triggered synonym replacement (prevents mutually exclusive AND like "export step stp").
     ascii_tokens = re.findall(r"[A-Za-z0-9_.-]{2,}", raw)
+    extra_ascii = [tok for tok in ascii_tokens if tok.lower() not in matched_ascii_keys]
 
     candidates: List[str] = []
     seen = {low}
 
+    def _dedupe_words(text: str) -> str:
+        seen_words: set[str] = set()
+        deduped: List[str] = []
+        for word in text.split():
+            wl = word.lower()
+            if wl not in seen_words:
+                seen_words.add(wl)
+                deduped.append(word)
+        return " ".join(deduped)
+
     def _add(q: str) -> None:
-        qn = " ".join(q.split()).strip()
+        qn = _dedupe_words(q).strip()
         if qn and qn.lower() not in seen and len(candidates) < max_variants:
             seen.add(qn.lower())
             candidates.append(qn)
 
     if len(matched_groups) == 1:
         primary_terms = matched_groups[0]
-        if ascii_tokens:
+        if extra_ascii:
             for t in primary_terms[:2]:
-                _add(f"{' '.join(ascii_tokens)} {t}")
+                _add(f"{' '.join(extra_ascii)} {t}")
         for t in primary_terms:
             _add(t)
     else:
         # Combine top terms from each matched concept (e.g., "凸台 方向" -> "Pad Direction")
         top_combo = " ".join(grp[0] for grp in matched_groups[:3])
-        if ascii_tokens:
-            top_combo = f"{top_combo} {' '.join(ascii_tokens)}"
+        if extra_ascii:
+            top_combo = f"{top_combo} {' '.join(extra_ascii)}"
         _add(top_combo)
         for grp in matched_groups:
             _add(grp[0])
