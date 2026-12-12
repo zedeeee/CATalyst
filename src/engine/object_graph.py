@@ -101,7 +101,7 @@ class ObjectGraph:
                 ):
                     tgt_canon = self.canonical_ifaces.get(tgt_key)
                     if tgt_canon and tgt_canon.lower() != sel_canon.lower():
-                        _add_edge(sel_canon, "Item(1).Value", "polymorphic_value", tgt_canon, 3.5, sel_canon)
+                        _add_edge(sel_canon, "Item(1).Value", "polymorphic_value", tgt_canon, 8.0, sel_canon)
 
             # 4. Parameters -> RealParam / Length / Formula / StrParam / IntParam / BoolParam
             params_canon = self.canonical_ifaces.get("parameters")
