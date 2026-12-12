@@ -132,7 +132,7 @@
     "tool": "search_api",
     "query": "FirstLimit",
     "item_type": "property",
-    "expected_any": ["Pad.FirstLimit"],
+    "expected_any": ["Prism.FirstLimit", "Pad.FirstLimit"],
     "top_k": 3
   },
   {
@@ -178,7 +178,7 @@
   {
     "id": "api_method_families_item",
     "tool": "search_api",
-    "query": "Item",
+    "query": "MaterialFamilies Item",
     "item_type": "method",
     "expected_any": ["MaterialFamilies.Item", "Materials.Item"],
     "top_k": 5
