@@ -9,11 +9,18 @@ Executes the full pipeline:
 """
 
 import argparse
+import hashlib
 import os
+import subprocess
 import sys
 import json
 import logging
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 from src.engine.local_config import (
     LOCAL_PATHS_CONFIG,
     is_running_in_venv,
@@ -38,100 +45,112 @@ def run_smoke_test(db_path: Path):
     
     from src.engine.db import CatalystDB
     import src.mcp.server as mcp_server
-    
-    # 1. Test Database Connectivity & Resolution
+
+    prev_db_env = os.environ.get("CATALYST_DB_PATH")
+    prev_db_instance = mcp_server._db_instance
     db = CatalystDB(db_path)
-    logger.info("  [1/6] Database connection & resolution verified.")
+    os.environ["CATALYST_DB_PATH"] = str(db_path)
+    mcp_server._db_instance = db
+    try:
+        # 1. Test Database Connectivity & Resolution
+        logger.info("  [1/8] Database connection & resolution verified.")
 
-    # 2. Test get_interface & Inheritance Fusion
-    pad_data = db.get_interface("Pad")
-    assert pad_data is not None, "Smoke test failed: 'Pad' interface not found."
-    assert "Prism" in pad_data.get("inheritance_chain", []), "Smoke test failed: 'Pad' inheritance chain missing 'Prism'."
-    method_names = [m["name"] for m in pad_data.get("methods", [])]
-    assert "GetDirection" in method_names, "Smoke test failed: Inherited method 'GetDirection' missing from 'Pad'."
-    logger.info("  [2/6] Interface retrieval & inheritance fusion verified ('Pad').")
+        # 2. Test get_interface & Inheritance Fusion
+        pad_data = db.get_interface("Pad")
+        assert pad_data is not None, "Smoke test failed: 'Pad' interface not found."
+        assert "Prism" in pad_data.get("inheritance_chain", []), "Smoke test failed: 'Pad' inheritance chain missing 'Prism'."
+        method_names = [m["name"] for m in pad_data.get("methods", [])]
+        assert "GetDirection" in method_names, "Smoke test failed: Inherited method 'GetDirection' missing from 'Pad'."
+        logger.info("  [2/8] Interface retrieval & inheritance fusion verified ('Pad').")
 
-    # 3. Test Bidirectional Enum Retrieval
-    enum_data = db.get_enum("CatProductSource")
-    assert enum_data is not None, "Smoke test failed: 'CatProductSource' enum not found."
-    assert any(v["name"] == "catProductMade" for v in enum_data["values"]), "Smoke test failed: 'catProductMade' missing in values."
+        # 3. Test Bidirectional Enum Retrieval
+        enum_data = db.get_enum("CatProductSource")
+        assert enum_data is not None, "Smoke test failed: 'CatProductSource' enum not found."
+        assert any(v["name"] == "catProductMade" for v in enum_data["values"]), "Smoke test failed: 'catProductMade' missing in values."
 
-    rev_val = db.get_enum(name="CatProductSource", value=1)
-    assert rev_val is not None and rev_val.get("matched_value", {}).get("name") == "catProductMade", (
-        f"Smoke test failed: Enum value lookup failed. Got: {rev_val}"
-    )
+        rev_val = db.get_enum(name="CatProductSource", value=1)
+        assert rev_val is not None and rev_val.get("matched_value", {}).get("name") == "catProductMade", (
+            f"Smoke test failed: Enum value lookup failed. Got: {rev_val}"
+        )
 
-    rev_member = db.get_enum(member_name="catProductMade")
-    assert rev_member is not None and rev_member["name"] == "CatProductSource", (
-        f"Smoke test failed: Enum member reverse lookup failed. Got: {rev_member}"
-    )
-    logger.info("  [3/6] Bidirectional enum query & reverse lookup verified ('CatProductSource').")
+        rev_member = db.get_enum(member_name="catProductMade")
+        assert rev_member is not None and rev_member["name"] == "CatProductSource", (
+            f"Smoke test failed: Enum member reverse lookup failed. Got: {rev_member}"
+        )
+        logger.info("  [3/8] Bidirectional enum query & reverse lookup verified ('CatProductSource').")
 
-    # 4. Test Property/Method Reverse Interface Search
-    prop_lookup = db.get_interfaces_by_member("PartNumber", member_type="property")
-    assert prop_lookup["total_host_interfaces"] > 0, "Smoke test failed: Reverse search for 'PartNumber' returned 0 hosts."
-    assert "Product" in prop_lookup["host_interfaces"], "Smoke test failed: 'Product' not found in host interfaces of 'PartNumber'."
-    logger.info("  [4/6] Property/method reverse host interface lookup verified ('PartNumber' -> 'Product').")
+        # 4. Test Property/Method Reverse Interface Search
+        prop_lookup = db.get_interfaces_by_member("PartNumber", member_type="property")
+        assert prop_lookup["total_host_interfaces"] > 0, "Smoke test failed: Reverse search for 'PartNumber' returned 0 hosts."
+        assert "Product" in prop_lookup["host_interfaces"], "Smoke test failed: 'Product' not found in host interfaces of 'PartNumber'."
+        logger.info("  [4/8] Property/method reverse host interface lookup verified ('PartNumber' -> 'Product').")
 
-    # 5. Test MCP Server Tool Endpoints & Granular Features
-    # 5.1 get_catia_interface with alias & member filtering
-    mcp_if_res = json.loads(
-        mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection", output_format="json")
-    )
-    assert not mcp_if_res.get("isError") and mcp_if_res.get("name") == "Pad", f"MCP interface query failed: {mcp_if_res}"
-    assert len(mcp_if_res["methods"]) == 1 and mcp_if_res["methods"][0]["name"] == "GetDirection", "Granular member filter failed"
+        # 5. Test MCP Server Tool Endpoints & Granular Features
+        # 5.1 get_catia_interface with alias & member filtering
+        mcp_if_res = json.loads(
+            mcp_server.get_catia_interface(interface_name="Pad", member_name="GetDirection", output_format="json")
+        )
+        assert not mcp_if_res.get("isError") and mcp_if_res.get("name") == "Pad", f"MCP interface query failed: {mcp_if_res}"
+        assert len(mcp_if_res["methods"]) == 1 and mcp_if_res["methods"][0]["name"] == "GetDirection", "Granular member filter failed"
 
-    # 5.2 Python pywin32 mapping hints on methods with out params
-    vis_res = db.get_interface("VisPropertySet", member_name="GetRealColor")
-    assert vis_res and len(vis_res["methods"]) == 1, "Failed to retrieve VisPropertySet.GetRealColor"
-    method_data = vis_res["methods"][0]
-    assert "python_mapping" in method_data and "pywin32_call" in method_data["python_mapping"], "Missing Python COM mapping hint"
+        # 5.2 Python pywin32 mapping hints on methods with out params
+        vis_res = db.get_interface("VisPropertySet", member_name="GetRealColor")
+        assert vis_res and len(vis_res["methods"]) == 1, "Failed to retrieve VisPropertySet.GetRealColor"
+        method_data = vis_res["methods"][0]
+        assert "python_mapping" in method_data and "pywin32_call" in method_data["python_mapping"], "Missing Python COM mapping hint"
 
-    # 5.3 get_catia_usecases tool
-    uc_res = json.loads(
-        mcp_server.get_catia_usecases(interface="VisPropertySet", member="GetRealColor", output_format="json")
-    )
-    assert not uc_res.get("isError") and uc_res.get("total_examples", 0) > 0, f"MCP usecase query failed: {uc_res}"
+        # 5.3 get_catia_usecases tool
+        uc_res = json.loads(
+            mcp_server.get_catia_usecases(interface="VisPropertySet", member="GetRealColor", output_format="json")
+        )
+        assert not uc_res.get("isError") and uc_res.get("total_examples", 0) > 0, f"MCP usecase query failed: {uc_res}"
 
-    # 5.4 get_catia_search_syntax tool
-    syntax_res = json.loads(mcp_server.get_catia_search_syntax(workbench="PartDesign", output_format="json"))
-    assert not syntax_res.get("isError") and syntax_res.get("prefix") == "CATPrtSearch", f"MCP search syntax failed: {syntax_res}"
+        # 5.4 get_catia_search_syntax tool
+        syntax_res = json.loads(mcp_server.get_catia_search_syntax(workbench="PartDesign", output_format="json"))
+        assert not syntax_res.get("isError") and syntax_res.get("prefix") == "CATPrtSearch", f"MCP search syntax failed: {syntax_res}"
 
-    # 5.5 get_catia_enum with alias and value
-    mcp_enum_res = json.loads(mcp_server.get_catia_enum(enum_name="CatProductSource", value=1, output_format="json"))
-    assert not mcp_enum_res.get("isError") and mcp_enum_res.get("matched_value", {}).get("name") == "catProductMade", (
-        f"MCP enum query failed: {mcp_enum_res}"
-    )
+        # 5.5 get_catia_enum with alias and value
+        mcp_enum_res = json.loads(mcp_server.get_catia_enum(enum_name="CatProductSource", value=1, output_format="json"))
+        assert not mcp_enum_res.get("isError") and mcp_enum_res.get("matched_value", {}).get("name") == "catProductMade", (
+            f"MCP enum query failed: {mcp_enum_res}"
+        )
 
-    # 5.6 search_catia_api with alias
-    mcp_search_res = json.loads(
-        mcp_server.search_catia_api(keyword="PartNumber", item_type="property", output_format="json")
-    )
-    assert not mcp_search_res.get("isError") and mcp_search_res.get("total_matches", 0) > 0, (
-        f"MCP search query failed: {mcp_search_res}"
-    )
-    logger.info("  [5/6] MCP tool endpoints, granular filters, usecase tools, and syntax verified.")
+        # 5.6 search_catia_api with alias
+        mcp_search_res = json.loads(
+            mcp_server.search_catia_api(keyword="PartNumber", item_type="property", output_format="json")
+        )
+        assert not mcp_search_res.get("isError") and mcp_search_res.get("total_matches", 0) > 0, (
+            f"MCP search query failed: {mcp_search_res}"
+        )
+        logger.info("  [5/8] MCP tool endpoints, granular filters, usecase tools, and syntax verified.")
 
-    # 6. Test MCP Server Global Exception Safety
-    err_res = json.loads(mcp_server.get_catia_interface(name="NonExistentInterface999", output_format="json"))
-    assert err_res.get("isError") is True, "MCP error handling failed: Expected isError: True for missing interface."
-    logger.info("  [6/8] MCP global exception safety & error responses verified.")
+        # 6. Test MCP Server Global Exception Safety
+        err_res = json.loads(mcp_server.get_catia_interface(name="NonExistentInterface999", output_format="json"))
+        assert err_res.get("isError") is True, "MCP error handling failed: Expected isError: True for missing interface."
+        logger.info("  [6/8] MCP global exception safety & error responses verified.")
 
-    # 7. Test FTS5 Full-Text Search Indexes & BM25
-    assert db._has_table("usecases_fts"), "Smoke test failed: 'usecases_fts' table missing."
-    assert db._has_table("apis_fts"), "Smoke test failed: 'apis_fts' table missing."
-    fts_recipes = db.search_recipes("export step", limit=3)
-    assert len(fts_recipes) > 0, "Smoke test failed: FTS5 recipe search returned 0 results."
-    logger.info("  [7/8] FTS5 full-text indexing & BM25 ranking verified.")
+        # 7. Test FTS5 Full-Text Search Indexes & BM25
+        assert db._has_table("usecases_fts"), "Smoke test failed: 'usecases_fts' table missing."
+        assert db._has_table("apis_fts"), "Smoke test failed: 'apis_fts' table missing."
+        fts_recipes = db.search_recipes("export step", limit=3)
+        assert len(fts_recipes) > 0, "Smoke test failed: FTS5 recipe search returned 0 results."
+        logger.info("  [7/8] FTS5 full-text indexing & BM25 ranking verified.")
 
-    # 8. Test Client Diagnostics
-    from src.client import CatiaClient
-    client = CatiaClient()
-    report = client.get_diagnostic_report()
-    assert "CATIA V5 Diagnostic Report" in report, "Smoke test failed: Client diagnostic report invalid."
-    logger.info("  [8/8] Client COM bridge & host diagnostics verified.")
+        # 8. Test Client Diagnostics
+        from src.client import CatiaClient
+        client = CatiaClient()
+        report = client.get_diagnostic_report()
+        assert "CATIA V5 Diagnostic Report" in report, "Smoke test failed: Client diagnostic report invalid."
+        logger.info("  [8/8] Client COM bridge & host diagnostics verified.")
 
-    logger.info("--- Smoke Tests Passed Successfully (8/8) ---\n")
+        logger.info("--- Smoke Tests Passed Successfully (8/8) ---\n")
+    finally:
+        db.close()
+        mcp_server._db_instance = prev_db_instance
+        if prev_db_env is None:
+            os.environ.pop("CATALYST_DB_PATH", None)
+        else:
+            os.environ["CATALYST_DB_PATH"] = prev_db_env
 
 
 def _warn_if_global_python():
@@ -154,7 +173,33 @@ def _prompt_chm_interactive() -> Path | None:
     return p.resolve() if (p and p.is_file()) else None
 
 
-def main():
+def _configure_stdio_utf8() -> None:
+    """Avoid Windows GBK console encoding crashes when printing Unicode status markers."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _compute_file_sha256(file_path: Path | None) -> str:
+    """Compute streaming SHA-256 hex digest for a source file, or '' if unavailable."""
+    if not file_path or not file_path.is_file():
+        return ""
+    h = hashlib.sha256()
+    try:
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError as exc:
+        logger.warning(f"Could not compute SHA-256 for {file_path}: {exc}")
+        return ""
+
+
+def main() -> None:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(
         description="Build CATalyst core API database (dist/catalyst.db) from local V5Automation.chm."
     )
@@ -201,8 +246,8 @@ def main():
             sys.exit(1)
         os.environ["CATALYST_7Z_PATH"] = str(sz_path.resolve())
 
-    raw_dir = Path("data/raw")
-    dist_dir = Path("dist")
+    raw_dir = PROJECT_ROOT / "data" / "raw"
+    dist_dir = PROJECT_ROOT / "dist"
     has_html = raw_dir.exists() and any(raw_dir.glob("**/*.htm"))
     interactive = (not args.yes) and bool(sys.stdin and sys.stdin.isatty())
 
@@ -243,8 +288,10 @@ def main():
             logger.info("Cancelled by user.")
             sys.exit(0)
 
+    catia_release = detect_release_from_path(chm_file) if chm_file else "unknown"
+    chm_sha256 = _compute_file_sha256(chm_file)
     if chm_file:
-        save_local_paths_config(chm_path=chm_file, release=detect_release_from_path(chm_file))
+        save_local_paths_config(chm_path=chm_file, release=catia_release)
 
     if args.force_unpack or not has_html:
         logger.info("Extracting raw HTML from V5Automation.chm...")
@@ -255,27 +302,37 @@ def main():
     else:
         logger.info("Found existing raw HTML extraction. Skipping unpack (use --force-unpack to re-extract).")
 
-    # Step 2 & 3: ETL & Build Database
+    # Step 2, 3 & 4: ETL into Staging DB -> Smoke Tests -> Atomic Commit
     logger.info("Starting CATalyst Builder...")
-    builder = CatalystBuilder(raw_dir=raw_dir, dist_dir=dist_dir)
-    builder.build()
-    
-    # Step 4: Run Post-Build Smoke Tests
-    db_path = dist_dir / "catalyst.db"
-    try:
-        run_smoke_test(db_path)
-    except Exception as e:
-        logger.error(f"Post-build smoke tests failed: {e}")
-        sys.exit(1)
+    with CatalystBuilder(
+        raw_dir=raw_dir,
+        dist_dir=dist_dir,
+        auto_commit=False,
+        catia_release=catia_release,
+        chm_sha256=chm_sha256,
+    ) as builder:
+        try:
+            tmp_db = builder.build(commit=False)
+            run_smoke_test(tmp_db)
+            builder.commit_atomic()
+        except Exception as e:
+            logger.error(f"Build or post-build smoke tests failed: {e}")
+            builder.cleanup_tmp()
+            sys.exit(1)
+        finally:
+            builder.cleanup_tmp()
 
     logger.info("Core API database build finished successfully.")
 
     if args.with_docs:
-        import subprocess
-        cmd = [sys.executable, str(Path(__file__).resolve().parent / "build_docs.py")]
+        cmd = [sys.executable, str(PROJECT_ROOT / "build_docs.py")]
         if args.yes:
             cmd.append("--yes")
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, cwd=str(PROJECT_ROOT), check=True)
+        except subprocess.CalledProcessError as exc:
+            logger.error("Offline docs build subprocess failed with exit code %s.", exc.returncode)
+            sys.exit(exc.returncode or 1)
 
 
 if __name__ == "__main__":

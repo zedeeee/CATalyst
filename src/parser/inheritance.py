@@ -11,18 +11,20 @@ logger = logging.getLogger(__name__)
 
 class InheritanceTree:
     def __init__(self, js_tree_path: Path):
-        self.js_tree_path = js_tree_path
+        self.js_tree_path = Path(js_tree_path)
         # Maps child_id -> parent_id
         self.father_links: Dict[str, str] = {}
         self._build_tree()
 
     def _build_tree(self):
         """Parses jsTree.js to extract fatherLink relationships."""
-        if not self.js_tree_path.exists():
-            logger.error(f"Cannot find jsTree.js at {self.js_tree_path}")
-            return
-            
-        with open(self.js_tree_path, 'r', encoding='iso-8859-1') as f:
+        if not self.js_tree_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot find jsTree.js at {self.js_tree_path}. "
+                "Ensure V5Automation.chm was unpacked completely."
+            )
+
+        with open(self.js_tree_path, 'r', encoding='iso-8859-1', errors='replace') as f:
             content = f.read()
             
         # Pattern: fatherLink["interface_Pad_13505"]="interface_Prism_14313";
@@ -47,7 +49,7 @@ class InheritanceTree:
             if not parent:
                 break
             # To prevent infinite loops in case of bad data
-            if parent in ancestors:
+            if parent == class_id or parent in ancestors:
                 logger.warning(f"Circular inheritance detected for {parent}")
                 break
             ancestors.append(parent)

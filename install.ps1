@@ -82,9 +82,11 @@ try {
     $syncExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
 
+    $useOfflineVenv = $false
     if ($syncExit -ne 0) {
         if (Test-Path -LiteralPath "$venvPython") {
             Write-Host "[WARN] uv sync exited with code $syncExit; continuing with existing .venv..." -ForegroundColor Yellow
+            $useOfflineVenv = $true
         }
         else {
             Write-Host "[ERROR] uv sync failed (code $syncExit) and no local .venv exists. Check network or Python 3.10+." -ForegroundColor Red
@@ -94,7 +96,12 @@ try {
 
     # 3. Run Python installer inside isolated .venv
     $ErrorActionPreference = "Continue"
-    & "$uvCmd" run python "$installerScript" @args
+    if ($useOfflineVenv) {
+        & "$uvCmd" run --no-sync --offline python "$installerScript" @args
+    }
+    else {
+        & "$uvCmd" run python "$installerScript" @args
+    }
     $installExit = $LASTEXITCODE
     $ErrorActionPreference = $prevEap
     exit $installExit

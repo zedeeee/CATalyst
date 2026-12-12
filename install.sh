@@ -39,9 +39,11 @@ done
 
 # 2. Sync isolated project .venv
 echo "[STEP 0] Syncing isolated virtual environment (.venv)..."
+USE_OFFLINE_VENV=0
 if ! "$UV_CMD" sync; then
   if [[ -x "$PROJECT_ROOT/.venv/bin/python" ]]; then
     echo "[WARN] uv sync failed; continuing with existing .venv..."
+    USE_OFFLINE_VENV=1
   else
     echo "[ERROR] uv sync failed and no local .venv exists. Check network/Python 3.10+."
     exit 1
@@ -49,4 +51,7 @@ if ! "$UV_CMD" sync; then
 fi
 
 # 3. Run Python installer inside isolated .venv
+if [[ "$USE_OFFLINE_VENV" -eq 1 ]]; then
+  exec "$UV_CMD" run --no-sync --offline python "$PROJECT_ROOT/install.py" "$@"
+fi
 exec "$UV_CMD" run python "$PROJECT_ROOT/install.py" "$@"

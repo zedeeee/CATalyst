@@ -17,11 +17,13 @@ End-to-end automated workflow:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
@@ -139,6 +141,8 @@ def find_uv_executable() -> str:
         home / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
         home / ".cargo" / "bin" / ("uv.exe" if os.name == "nt" else "uv"),
     ]
+    if os.name == "nt":
+        candidates.append(home / "scoop" / "shims" / "uv.exe")
     for cand in candidates:
         if cand.is_file():
             return str(cand.resolve())
@@ -198,6 +202,8 @@ def build_catalyst_mcp_entry(
 ) -> Dict[str, object]:
     """Build the normalized mcpServers.catalyst entry dict."""
     env_block: Dict[str, str] = dict(existing_env or {})
+    env_block.pop("CATALYST_INSTALL_ROOT", None)
+    env_block.pop("CATALYST_DOC_ROOT", None)
     env_block["PYTHONIOENCODING"] = "utf-8"
     env_block["PYTHONUTF8"] = "1"
 
@@ -231,20 +237,22 @@ def register_mcp_config(
 ) -> Tuple[Path, Optional[Path]]:
     """
     Safely merge mcpServers.catalyst into config_path without modifying any other MCP entries.
-    Creates a `.bak` backup if the file already exists.
+    Handles UTF-8 BOM JSON, preserves an initial `.orig.bak` backup plus timestamped backups
+    on subsequent changes, and writes atomically via temp file + os.replace.
     """
     config_path.parent.mkdir(parents=True, exist_ok=True)
     backup_path: Optional[Path] = None
     data: Dict[str, object] = {}
+    file_existed = config_path.is_file()
+    raw_bytes: Optional[bytes] = None
 
-    if config_path.is_file():
-        raw_text = config_path.read_text(encoding="utf-8")
+    if file_existed:
+        raw_bytes = config_path.read_bytes()
+        raw_text = raw_bytes.decode("utf-8-sig")
         if raw_text.strip():
             data = json.loads(raw_text)
             if not isinstance(data, dict):
                 raise ValueError(f"Existing MCP config is not a JSON object: {config_path}")
-        backup_path = config_path.with_suffix(config_path.suffix + ".bak")
-        shutil.copy2(config_path, backup_path)
 
     servers = data.get("mcpServers")
     if not isinstance(servers, dict):
@@ -264,7 +272,46 @@ def register_mcp_config(
         existing_env=existing_env,
     )
 
-    config_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    new_content = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    new_bytes = new_content.encode("utf-8")
+
+    if file_existed and raw_bytes == new_bytes:
+        return config_path, None
+
+    if file_existed:
+        orig_backup = config_path.with_name(f"{config_path.name}.orig.bak")
+        if not orig_backup.exists():
+            backup_path = orig_backup
+        else:
+            ts = datetime.now().strftime("%Y%m%d%H%M%S")
+            candidate = config_path.with_name(f"{config_path.name}.bak.{ts}")
+            if candidate.exists():
+                ts_micro = datetime.now().strftime("%Y%m%d%H%M%S%f")
+                candidate = config_path.with_name(f"{config_path.name}.bak.{ts_micro}")
+            backup_path = candidate
+        shutil.copy2(config_path, backup_path)
+
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=config_path.parent,
+            prefix=f".{config_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(new_bytes)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, config_path)
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     return config_path, backup_path
 
 
@@ -476,7 +523,11 @@ def main() -> None:
         if args.rebuild:
             build_cmd.append("--force-unpack")
         sys.stdout.flush()
-        subprocess.run(build_cmd, cwd=str(PROJECT_ROOT), check=True)
+        try:
+            subprocess.run(build_cmd, cwd=str(PROJECT_ROOT), check=True)
+        except subprocess.CalledProcessError as exc:
+            print(f"\n[ERROR] 核心数据库构建失败 (exit code {exc.returncode})。")
+            sys.exit(exc.returncode or 1)
     else:
         print(f"  [SKIP] 已存在核心数据库: {core_db}（如需强制重建请加 --rebuild）")
 
@@ -499,7 +550,11 @@ def main() -> None:
             if args.workers > 0:
                 docs_cmd.extend(["--workers", str(args.workers)])
             sys.stdout.flush()
-            subprocess.run(docs_cmd, cwd=str(PROJECT_ROOT), check=True)
+            try:
+                subprocess.run(docs_cmd, cwd=str(PROJECT_ROOT), check=True)
+            except subprocess.CalledProcessError as exc:
+                print(f"\n[ERROR] 离线文档库构建失败 (exit code {exc.returncode})。")
+                sys.exit(exc.returncode or 1)
             built_docs = True
         else:
             print(f"\n[3/4] [SKIP] 已存在离线文档库: {docs_db}（已绑定运行前缀: {doc_root}）")

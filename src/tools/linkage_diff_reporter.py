@@ -33,63 +33,109 @@ def generate_linkage_report(
 
     # 1. Analyze baseline Core DB
     core_conn = sqlite3.connect(str(core_path))
-    cur = core_conn.cursor()
-    total_interfaces = cur.execute("SELECT COUNT(*) FROM interfaces").fetchone()[0]
-    total_methods = cur.execute("SELECT COUNT(*) FROM methods").fetchone()[0]
-    total_properties = cur.execute("SELECT COUNT(*) FROM properties").fetchone()[0]
-    total_members = total_methods + total_properties
+    try:
+        cur = core_conn.cursor()
+        total_interfaces = cur.execute("SELECT COUNT(*) FROM interfaces").fetchone()[0]
+        total_methods = cur.execute("SELECT COUNT(*) FROM methods").fetchone()[0]
+        total_properties = cur.execute("SELECT COUNT(*) FROM properties").fetchone()[0]
+        total_members = total_methods + total_properties
+        total_usecases = cur.execute("SELECT COUNT(*) FROM usecases").fetchone()[0]
 
-    baseline_ifaces: Set[str] = set()
-    for (name,) in cur.execute("SELECT DISTINCT interface_name FROM usecases"):
-        if name:
-            baseline_ifaces.add(name.lower())
-    core_conn.close()
+        canonical_ifaces: Dict[str, str] = {}
+        for (name,) in cur.execute("SELECT name FROM interfaces"):
+            if name:
+                canonical_ifaces[name.lower()] = name
+
+        baseline_ifaces: Set[str] = set()
+        for (name,) in cur.execute("SELECT DISTINCT interface_name FROM usecases"):
+            if name:
+                baseline_ifaces.add(name.lower())
+    finally:
+        core_conn.close()
 
     # 2. Analyze Enriched Docs DB
-    docs_conn = sqlite3.connect(str(docs_path))
-    cur = docs_conn.cursor()
+    docs_conn: sqlite3.Connection | None = sqlite3.connect(str(docs_path))
+    try:
+        cur = docs_conn.cursor()
 
-    cur.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='doc_api_links'")
-    if not cur.fetchone():
-        from src.engine.linkage_builder import LinkageBuilder
-        builder = LinkageBuilder(core_path, docs_path)
-        builder.build_linkages()
+        cur.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='doc_api_links'")
+        row = cur.fetchone()
+        if not row or row[0] == 0:
+            docs_conn.close()
+            docs_conn = None
+            from src.engine.linkage_builder import LinkageBuilder
 
-    cur.execute("SELECT COUNT(*) FROM doc_api_links")
-    total_links = cur.fetchone()[0]
+            builder = LinkageBuilder(core_path, docs_path)
+            builder.build_linkages()
+            docs_conn = sqlite3.connect(str(docs_path))
+            cur = docs_conn.cursor()
 
-    cur.execute("SELECT COUNT(*) FROM doc_api_links WHERE target_type = 'sample'")
-    sample_links = cur.fetchone()[0]
+        def _table_count(table_name: str) -> int:
+            cur.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+            exists_row = cur.fetchone()
+            if not exists_row or exists_row[0] == 0:
+                return 0
+            cnt_row = cur.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()
+            return cnt_row[0] if cnt_row else 0
 
-    cur.execute("SELECT COUNT(*) FROM doc_api_links WHERE target_type = 'doc'")
-    doc_links = cur.fetchone()[0]
+        total_doc_samples = _table_count("doc_samples")
+        total_doc_pages = _table_count("doc_pages")
 
-    docs_linked_ifaces: Set[str] = set()
-    for (name,) in cur.execute("SELECT DISTINCT interface_name FROM doc_api_links"):
-        if name:
-            docs_linked_ifaces.add(name.lower())
+        cur.execute("SELECT COUNT(*) FROM doc_api_links")
+        total_links = cur.fetchone()[0]
 
-    cur.execute("SELECT COUNT(DISTINCT member_name) FROM doc_api_links")
-    linked_members = cur.fetchone()[0]
+        cur.execute("SELECT COUNT(*) FROM doc_api_links WHERE target_type = 'sample'")
+        sample_links = cur.fetchone()[0]
 
-    # Find newly uncovered interfaces (0 in baseline usecases, but found in docs_db)
-    uncovered_ifaces: List[Tuple[str, int, int]] = []
-    for iface_lower in sorted(docs_linked_ifaces):
-        if iface_lower not in baseline_ifaces:
-            cur.execute(
-                "SELECT COUNT(*) FROM doc_api_links WHERE interface_name COLLATE NOCASE = ? AND target_type = 'sample'",
-                (iface_lower,),
+        cur.execute("SELECT COUNT(*) FROM doc_api_links WHERE target_type = 'doc'")
+        doc_links = cur.fetchone()[0]
+
+        cur.execute("SELECT COUNT(DISTINCT member_name) FROM doc_api_links")
+        linked_members = cur.fetchone()[0]
+
+        # Single aggregation query to eliminate N+1 queries and preserve real interface casing & rel_path
+        iface_stats: Dict[str, Dict[str, Any]] = {}
+        for iface_name, target_type, cnt, first_rel_path in cur.execute(
+            """
+            SELECT interface_name, target_type, COUNT(*), MIN(rel_path)
+            FROM doc_api_links
+            GROUP BY interface_name, target_type
+            """
+        ):
+            if not iface_name:
+                continue
+            key = iface_name.lower()
+            entry = iface_stats.setdefault(
+                key,
+                {
+                    "name": canonical_ifaces.get(key, iface_name),
+                    "sample": 0,
+                    "doc": 0,
+                    "sample_path": "",
+                    "doc_path": "",
+                },
             )
-            s_cnt = cur.fetchone()[0]
-            cur.execute(
-                "SELECT COUNT(*) FROM doc_api_links WHERE interface_name COLLATE NOCASE = ? AND target_type = 'doc'",
-                (iface_lower,),
-            )
-            d_cnt = cur.fetchone()[0]
-            uncovered_ifaces.append((iface_lower, s_cnt, d_cnt))
+            if target_type == "sample":
+                entry["sample"] += cnt
+                if not entry["sample_path"] and first_rel_path:
+                    entry["sample_path"] = first_rel_path
+            elif target_type == "doc":
+                entry["doc"] += cnt
+                if not entry["doc_path"] and first_rel_path:
+                    entry["doc_path"] = first_rel_path
 
-    combined_ifaces = baseline_ifaces.union(docs_linked_ifaces)
-    docs_conn.close()
+        docs_linked_ifaces: Set[str] = set(iface_stats.keys())
+        uncovered_ifaces: List[Tuple[str, int, int, str]] = []
+        for iface_lower in sorted(docs_linked_ifaces):
+            if iface_lower not in baseline_ifaces:
+                entry = iface_stats[iface_lower]
+                first_path = entry["sample_path"] or entry["doc_path"] or "-"
+                uncovered_ifaces.append((entry["name"], entry["sample"], entry["doc"], first_path))
+
+        combined_ifaces = baseline_ifaces.union(docs_linked_ifaces)
+    finally:
+        if docs_conn is not None:
+            docs_conn.close()
 
     # Metrics
     baseline_iface_count = len(baseline_ifaces)
@@ -112,9 +158,9 @@ def generate_linkage_report(
         f"| **总接口总数** | {total_interfaces} 个 | {total_interfaces} 个 | - |",
         f"| **覆盖的接口数** | {baseline_iface_count} 个 ({baseline_pct}%) | **{combined_iface_count} 个 ({combined_pct}%)** | **+{newly_uncovered_count} 个接口脱离零用例状态** |",
         f"| **总方法与属性数** | {total_members} 个 | {total_members} 个 | - |",
-        f"| **穿透关联代码片段** | 3,777 条 (CHM Snippets) | **{3777 + total_links} 条** | **+{total_links} 条官方实战调用** |",
-        f"| - 官方样板宏调用 (`.CATScript`) | 0 处穿透定位 | **{sample_links} 处精确行号代码** | 覆盖 2,415 个官方样板宏 |",
-        f"| - 官方文档用例代码 (`.htm`) | 0 处穿透定位 | **{doc_links} 处实战代码** | 穿透 12,179 篇官方 HTML |",
+        f"| **穿透关联代码片段** | {total_usecases:,} 条 (CHM Snippets) | **{total_usecases + total_links:,} 条** | **+{total_links:,} 条官方实战调用** |",
+        f"| - 官方样板宏调用 (`.CATScript`) | 0 处穿透定位 | **{sample_links} 处精确行号代码** | 覆盖 {total_doc_samples:,} 个官方样板宏 |",
+        f"| - 官方文档用例代码 (`.htm`) | 0 处穿透定位 | **{doc_links} 处实战代码** | 穿透 {total_doc_pages:,} 篇官方 HTML |",
         "",
         "## 2. 重点解冻接口清单 (原零用例 -> 现已打通官方实战)",
         "",
@@ -124,9 +170,8 @@ def generate_linkage_report(
         "| :--- | :--- | :--- | :--- |",
     ]
 
-    for iface_lower, s_cnt, d_cnt in uncovered_ifaces[:25]:
-        sample_preview = "importMaterialLibrary.CATScript" if "mat" in iface_lower else "Official CAA Macro"
-        md_lines.append(f"| `{iface_lower.capitalize()}` | {s_cnt} 处 | {d_cnt} 处 | `{sample_preview}` |")
+    for iface_name, s_cnt, d_cnt, sample_preview in uncovered_ifaces[:25]:
+        md_lines.append(f"| `{iface_name}` | {s_cnt} 处 | {d_cnt} 处 | `{sample_preview}` |")
 
     if len(uncovered_ifaces) > 25:
         md_lines.append(f"| *(其余 {len(uncovered_ifaces) - 25} 个接口略)* | ... | ... | ... |")
@@ -150,6 +195,10 @@ def generate_linkage_report(
 
     return {
         "total_interfaces": total_interfaces,
+        "total_usecases": total_usecases,
+        "total_doc_samples": total_doc_samples,
+        "total_doc_pages": total_doc_pages,
+        "linked_members": linked_members,
         "baseline_iface_count": baseline_iface_count,
         "combined_iface_count": combined_iface_count,
         "newly_uncovered_count": newly_uncovered_count,
