@@ -120,7 +120,71 @@ SEARCH_WORKBENCHES = {
             "CATSearch.Topology.Edge.Visibility=Visible,all",
             "CATSearch.Geometry.Surface,all"
         ]
-    }
+    },
+    "Knowledgeware": {
+        "prefix": "CATKweSearch",
+        "description": "Knowledgeware (Parameters, Formulas, Rules, Checks, Design Tables)",
+        "types": [
+            {"type": "Formula", "description": "Knowledgeware formula relation"},
+            {"type": "Rule", "description": "Knowledge Advisor rule"},
+            {"type": "Check", "description": "Knowledge Advisor check"},
+            {"type": "DesignTable", "description": "External Excel/text design table"},
+            {"type": "Parameter", "description": "User or intrinsic parameter"},
+            {"type": "SetOfEquation", "description": "Set of equations relation"},
+            {"type": "Law", "description": "Knowledgeware mathematical law"},
+            {"type": "Action", "description": "Knowledgeware action"},
+            {"type": "Reaction", "description": "Event-driven knowledge reaction"},
+        ],
+        "examples": [
+            "CATKweSearch.Formula,all",
+            "CATKweSearch.DesignTable,all",
+            "CATKweSearch.Rule.Visibility=Visible,all",
+            "CATKweSearch.Parameter.Name='*Length*',all",
+            "CATKweSearch.Check,all",
+        ],
+    },
+    "SheetMetal": {
+        "prefix": "CATSmdSearch",
+        "description": "Generative Sheetmetal Design (Walls, Bends, Flanges, Stamps, CutOuts)",
+        "types": [
+            {"type": "Wall", "description": "Sheetmetal planar wall feature"},
+            {"type": "WallOnEdge", "description": "Wall created on an existing edge"},
+            {"type": "Bend", "description": "Sheetmetal bend feature"},
+            {"type": "Flange", "description": "Swept flange feature"},
+            {"type": "Hem", "description": "Hemmed edge feature"},
+            {"type": "Stamp", "description": "Formed stamp / louver / bead feature"},
+            {"type": "CutOut", "description": "Sheetmetal cutout opening"},
+            {"type": "CornerRelief", "description": "Bend corner relief feature"},
+            {"type": "Hole", "description": "Sheetmetal circular hole"},
+            {"type": "Pocket", "description": "Sheetmetal pocket cutout"},
+        ],
+        "examples": [
+            "CATSmdSearch.Wall,all",
+            "CATSmdSearch.Bend,all",
+            "CATSmdSearch.Flange.Name='*Flange*',all",
+            "CATSmdSearch.CutOut,all",
+            "CATSmdSearch.Stamp,all",
+        ],
+    },
+    "DMU": {
+        "prefix": "CATDMUSearch",
+        "description": "Digital Mock-Up (DMU Space Analysis, Navigator, Clash, Distance, Section)",
+        "types": [
+            {"type": "Clash", "description": "DMU interference / clash analysis result"},
+            {"type": "Distance", "description": "DMU minimum distance / band analysis"},
+            {"type": "Section", "description": "DMU dynamic sectioning plane/box"},
+            {"type": "AnnotatedView", "description": "DMU Navigator annotated view"},
+            {"type": "Hyperlink", "description": "DMU hyperlink attachment"},
+            {"type": "Group", "description": "DMU product/geometry group"},
+            {"type": "Measure", "description": "DMU measurement feature"},
+        ],
+        "examples": [
+            "CATDMUSearch.Section,all",
+            "CATDMUSearch.Clash,all",
+            "CATDMUSearch.Distance,all",
+            "CATDMUSearch.AnnotatedView,all",
+        ],
+    },
 }
 
 SEARCH_SCOPES = {
