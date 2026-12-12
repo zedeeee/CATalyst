@@ -23,7 +23,7 @@ def _build_minimal_synthetic_docs(root: Path):
     (mod / "images").mkdir(parents=True)
     (mod / "samples").mkdir(parents=True)
     (doc_online / "CATIA_P3_TOC.xml").write_text(
-        '<Root><Solution name="Infrastructure"><Product name="Catalog Editor" dir="cceug_C2"/></Solution></Root>',
+        '<Root><ITEM searchFilter="Solution" name="Infrastructure"><DITEM name="Catalog Editor" dir="cceug_C2" href="cceug_C2/cceugbt0102.htm"/></ITEM></Root>',
         encoding="utf-8",
     )
     (mod / "images" / "batch shot.png").write_bytes(b"\x89PNG\r\n")
@@ -75,6 +75,9 @@ class TestPrefixRelocation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             doc_online, inst_root = _build_minimal_synthetic_docs(root)
+            toc_map = docs_parser.parse_toc_xml(doc_online)
+            assert toc_map, "parse_toc_xml should extract solution/product mapping from synthetic CATIA_P3_TOC.xml"
+            self.assertEqual(toc_map.get("cceug_C2"), ("Infrastructure", "Catalog Editor"))
             db_path = root / "catalyst_docs.db"
             CatalystDocsBuilder(
                 output_db=db_path,
@@ -93,6 +96,8 @@ class TestPrefixRelocation(unittest.TestCase):
                 clear=False,
             ):
                 page_local = db.get_doc_page("cceug_C2/cceugbt0102.htm")
+                self.assertEqual(page_local["solution"], "Infrastructure")
+                self.assertEqual(page_local["product_name"], "Catalog Editor")
                 self.assertEqual(page_local["doc_root_scheme"], "local")
                 self.assertIn("abs_path", page_local)
                 self.assertNotIn("url", page_local)

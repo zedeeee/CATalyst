@@ -94,5 +94,269 @@
     "item_type": "all",
     "expected_empty": true,
     "top_k": 5
+  },
+  {
+    "id": "api_camel_shapefactory_addnewpad",
+    "tool": "search_api",
+    "query": "AddNewPad",
+    "item_type": "method",
+    "expected_any": ["ShapeFactory.AddNewPad"],
+    "top_k": 3
+  },
+  {
+    "id": "api_part_document_search",
+    "tool": "search_api",
+    "query": "PartDocument",
+    "item_type": "interface",
+    "expected_any": ["PartDocument"],
+    "top_k": 3
+  },
+  {
+    "id": "api_visproperty_color",
+    "tool": "search_api",
+    "query": "GetRealColor",
+    "item_type": "method",
+    "expected_any": ["VisPropertySet.GetRealColor"],
+    "top_k": 3
+  },
+  {
+    "id": "api_enum_holetype",
+    "tool": "search_api",
+    "query": "CatHoleType",
+    "item_type": "enum",
+    "expected_any": ["CatHoleType"],
+    "top_k": 3
+  },
+  {
+    "id": "api_property_firstlimit",
+    "tool": "search_api",
+    "query": "FirstLimit",
+    "item_type": "property",
+    "expected_any": ["Pad.FirstLimit"],
+    "top_k": 3
+  },
+  {
+    "id": "api_interface_prism",
+    "tool": "search_api",
+    "query": "Prism",
+    "item_type": "interface",
+    "expected_any": ["Prism"],
+    "top_k": 2
+  },
+  {
+    "id": "api_interface_material",
+    "tool": "search_api",
+    "query": "Material",
+    "item_type": "interface",
+    "expected_any": ["Material"],
+    "top_k": 3
+  },
+  {
+    "id": "api_method_createrenderingdata",
+    "tool": "search_api",
+    "query": "CreateRenderingData",
+    "item_type": "method",
+    "expected_any": ["Material.CreateRenderingData"],
+    "top_k": 3
+  },
+  {
+    "id": "api_property_releasedoc",
+    "tool": "search_api",
+    "query": "Release",
+    "item_type": "property",
+    "expected_any": ["SystemConfiguration.Release"],
+    "top_k": 5
+  },
+  {
+    "id": "api_property_families",
+    "tool": "search_api",
+    "query": "Families",
+    "item_type": "property",
+    "expected_any": ["MaterialDocument.Families"],
+    "top_k": 3
+  },
+  {
+    "id": "api_method_families_item",
+    "tool": "search_api",
+    "query": "Item",
+    "item_type": "method",
+    "expected_any": ["MaterialFamilies.Item", "Materials.Item"],
+    "top_k": 5
+  },
+  {
+    "id": "recipe_chinese_convex_direction",
+    "tool": "search_recipes",
+    "query": "凸台 direction",
+    "expected_any": ["Pad"],
+    "require_community": true,
+    "top_k": 5
+  },
+  {
+    "id": "recipe_chinese_batch_export",
+    "tool": "search_recipes",
+    "query": "批量导出 step",
+    "expected_any": ["Product"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_bounding_box",
+    "tool": "search_recipes",
+    "query": "Bounding Box",
+    "expected_any": ["Part"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_surface_boundary",
+    "tool": "search_recipes",
+    "query": "boundary extract",
+    "expected_any": ["HybridShapeExtract"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_title_block",
+    "tool": "search_recipes",
+    "query": "Title Block",
+    "expected_any": ["DrawingDocument"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_catalog_csv",
+    "tool": "search_recipes",
+    "query": "CreateCatalogFromcsv",
+    "expected_any": ["CatalogDocument"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_catsettings_xml",
+    "tool": "search_recipes",
+    "query": "CATBatGenXMLSet",
+    "expected_any": ["SettingControllers"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_relation_hidden",
+    "tool": "search_recipes",
+    "query": "Relation Hidden",
+    "expected_any": ["Relation"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_material_puticon_contract",
+    "tool": "search_recipes",
+    "query": "PutIcon 目录",
+    "expected_any": ["Material"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_official_source_filter",
+    "tool": "search_recipes",
+    "query": "GetRealColor",
+    "expected_any": ["VisPropertySet"],
+    "require_community": false,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_bom_mass",
+    "tool": "search_recipes",
+    "query": "Inertia BOM",
+    "expected_any": ["Product"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "api_inheritance_noise_guard_pad",
+    "tool": "search_api",
+    "query": "Pad",
+    "item_type": "interface",
+    "expected_any": ["Pad"],
+    "top_k": 1
+  },
+  {
+    "id": "api_inheritance_noise_guard_application",
+    "tool": "search_api",
+    "query": "Application",
+    "item_type": "interface",
+    "expected_any": ["Application"],
+    "top_k": 1
+  },
+  {
+    "id": "api_inheritance_noise_guard_material",
+    "tool": "search_api",
+    "query": "Material",
+    "item_type": "interface",
+    "expected_any": ["Material"],
+    "top_k": 1
+  },
+  {
+    "id": "api_camel_shapefactory",
+    "tool": "search_api",
+    "query": "ShapeFactory",
+    "item_type": "property",
+    "expected_any": ["Part.ShapeFactory"],
+    "top_k": 3
+  },
+  {
+    "id": "api_enum_productsources",
+    "tool": "search_api",
+    "query": "CatProductSource",
+    "item_type": "enum",
+    "expected_any": ["CatProductSource"],
+    "top_k": 2
+  },
+  {
+    "id": "api_method_add_materialfamily",
+    "tool": "search_api",
+    "query": "Add",
+    "item_type": "method",
+    "expected_any": ["MaterialFamilies.Add", "Materials.Add"],
+    "top_k": 5
+  },
+  {
+    "id": "api_property_activedocument",
+    "tool": "search_api",
+    "query": "ActiveDocument",
+    "item_type": "property",
+    "expected_any": ["Application.ActiveDocument"],
+    "top_k": 3
+  },
+  {
+    "id": "recipe_chinese_designtable",
+    "tool": "search_recipes",
+    "query": "设计表 CRLF",
+    "expected_any": ["DesignTable"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_chinese_catalog",
+    "tool": "search_recipes",
+    "query": "标准件 Catalog",
+    "expected_any": ["CatalogDocument"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_chinese_material",
+    "tool": "search_recipes",
+    "query": "材质库 PutIcon",
+    "expected_any": ["Material"],
+    "require_community": true,
+    "top_k": 3
+  },
+  {
+    "id": "recipe_chinese_bounding_box",
+    "tool": "search_recipes",
+    "query": "包围盒 bounding box",
+    "expected_any": ["Part"],
+    "require_community": true,
+    "top_k": 3
   }
 ]

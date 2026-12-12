@@ -117,6 +117,8 @@ def build_synthetic_core_db(db_path: Path) -> Path:
         ("MaterialDocument", "Families", "MaterialFamilies", 1, "MaterialDocument", "Returns the collection of material families."),
         ("MaterialFamily", "Materials", "Materials", 1, "MaterialFamily", "Returns the collection of materials."),
         ("Material", "RenderingMaterial", "RenderingMaterial", 1, "Material", "Returns rendering material parameters."),
+        ("Pad", "FirstLimit", "Limit", 1, "Prism", "Returns the first limit of the pad."),
+        ("Pad", "DirectionOrientation", "CatPrismOrientation", 0, "Prism", "Returns or sets the extrusion direction orientation."),
     ]
     # Add inherited Application/Name clones across noise features + Material/Pad
     for iface_name in [f"NoiseFeature{i}" for i in range(1, 21)] + ["Pad", "Prism", "Product", "Material"]:
@@ -125,7 +127,24 @@ def build_synthetic_core_db(db_path: Path) -> Path:
     cur.executemany("INSERT INTO properties VALUES (?, ?, ?, ?, ?, ?)", properties)
 
     methods = [
-        ("Pad", "GetDirection", "void", json.dumps([{"name": "ioDirection", "type": "CATSafeArrayVariant"}]), "Prism", "Returns extrusion direction.", ""),
+        (
+            "Pad",
+            "GetDirection",
+            "void",
+            json.dumps([{"name": "ioDirection", "type": "CATSafeArrayVariant"}]),
+            "Prism",
+            "Returns the pad extrusion direction. The array must be previously initialized before calling this method.",
+            "ioDirection The direction coordinates of the pad extrusion.",
+        ),
+        (
+            "Pad",
+            "SetDirection",
+            "void",
+            json.dumps([{"name": "iDirection", "type": "CATSafeArrayVariant"}]),
+            "Prism",
+            "Sets the pad extrusion direction.",
+            "",
+        ),
         ("Pad", "GetItem", "CATBaseDispatch", json.dumps([{"name": "IDName", "type": "CATBSTR"}]), "AnyObject", "Retrieves an automation item by name.", ""),
         ("Prism", "GetDirection", "void", json.dumps([{"name": "ioDirection", "type": "CATSafeArrayVariant"}]), "Prism", "Returns prism direction.", ""),
         (

@@ -186,7 +186,7 @@ uv run python build_docs.py \
 - `CATALYST_DOCS_DB_PATH`：覆写或指向团队共享的 `catalyst_docs.db` 路径。
 - `CATALYST_7Z_PATH`：手动指定 `7z`/`7za` 可执行文件路径。
 - `CATALYST_OUTPUT_FORMAT`：设置全部 10 个 MCP 工具的默认输出格式（默认 `card` 人类友好 Markdown/IDL 卡片，`json` 多行缩进 JSON，或 `compact_json` 单行紧凑 JSON）。
-- `CATALYST_PRETTY_JSON`：旧版兼容开关（设为 `1` 时将 `compact_json` 升级为多行 `json`）。
+- `CATALYST_PRETTY_JSON`：旧版兼容开关（设为 `1` 时仅当未显式传入 `output_format` / `--format` 且 `CATALYST_OUTPUT_FORMAT=compact_json`，或调用 `dump_compact_json()` 时升级为多行缩进 `json`；对默认 `card` 模式与显式指定格式不生效）。
 
 ---
 
@@ -241,6 +241,7 @@ uv run python catalyst_cli.py samples "AISC_C" --ext .catpart --source startup
 ```text
 CATalyst/
 ├── data/
+│   ├── pitfalls.json               # 方法级调用约束与安全范式规则库 (热加载)
 │   ├── recipes/                    # 经 AST 校验的社区工业 Recipe 库 (JSON)
 │   └── raw/                        # 本地解包的 CHM HTML (.gitignore 忽略)
 ├── dist/
@@ -253,7 +254,8 @@ CATalyst/
 │   ├── parser/                     # CHM 解包器 (7z/hh)、HTML 解析、继承链融合、离线文档 ETL
 │   ├── engine/                     # 线程安全 SQLite FTS5 检索引擎 (db.py, docs_db.py, local_config.py)
 │   ├── mcp/                        # FastMCP / MCPServer 服务端，暴露 10 个工具 (server.py)
-│   └── client/                     # 可选宿主机诊断工具
+│   ├── tools/                      # 开发者诊断与覆盖率看板工具 (linkage_diff_reporter.py)
+│   └── client.py                   # 可选活体 CATIA COM 宿主机诊断客户端
 ├── skills/catalyst-query/          # Agent Skill 定义 (SKILL.md)
 ├── tests/                          # 自动化测试套件（引擎、FTS5、Schema、跨机移植、安装器、MCP）
 ├── install.ps1 / install.sh        # 一键安装入口（Windows / macOS / Linux）

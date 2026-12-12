@@ -186,7 +186,7 @@ Optional environment overrides:
 - `CATALYST_DOCS_DB_PATH`: Custom path to a shared/relocated `catalyst_docs.db`.
 - `CATALYST_7Z_PATH`: Custom path to `7z`/`7za` executable.
 - `CATALYST_OUTPUT_FORMAT`: Default output format across all 10 MCP tools (`card` human-friendly Markdown/IDL default, `json` multiline indented JSON, or `compact_json` single-line JSON).
-- `CATALYST_PRETTY_JSON`: Legacy switch (`1` upgrades `compact_json` to multiline `json`).
+- `CATALYST_PRETTY_JSON`: Legacy switch (`1` upgrades `CATALYST_OUTPUT_FORMAT=compact_json` and `dump_compact_json()` to multiline indented `json`; has no effect in default `card` mode or when `output_format` / `--format` is explicitly passed).
 
 ---
 
@@ -241,6 +241,7 @@ uv run python catalyst_cli.py samples "AISC_C" --ext .catpart --source startup
 ```text
 CATalyst/
 ├── data/
+│   ├── pitfalls.json               # Method-level calling caveats & safe patterns (hot-reloaded)
 │   ├── recipes/                    # Curated, AST-verified community recipes (JSON)
 │   └── raw/                        # Local extracted CHM HTML (.gitignore)
 ├── dist/
@@ -253,7 +254,8 @@ CATalyst/
 │   ├── parser/                     # CHM unpacker (7z/hh), HTML parser, inheritance tree, offline docs ETL
 │   ├── engine/                     # Thread-safe SQLite FTS5 engines (db.py, docs_db.py, local_config.py)
 │   ├── mcp/                        # FastMCP / MCPServer exposing 10 tools (server.py)
-│   └── client/                     # Optional host diagnostics
+│   ├── tools/                      # Developer diagnostics & coverage utilities (linkage_diff_reporter.py)
+│   └── client.py                   # Optional live CATIA COM host diagnostics
 ├── skills/catalyst-query/          # Agent Skill definition (SKILL.md)
 ├── tests/                          # Automated tests (engine, FTS5, schema, portability, installer, MCP)
 ├── install.ps1 / install.sh        # One-click installers (Windows / macOS / Linux)
