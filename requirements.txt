@@ -1,5 +1,7 @@
+# Generated via `uv export --no-hashes --no-emit-project` (keep in sync with pyproject.toml).
 beautifulsoup4>=4.12.0
 lxml>=5.0.0
 tqdm>=4.66.0
 mcp>=1.0.0
+pywin32>=306; sys_platform == 'win32'
 pytest>=8.0.0

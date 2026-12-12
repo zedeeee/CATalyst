@@ -11,7 +11,11 @@ from pathlib import Path
 from typing import Dict, List, Any
 from bs4 import BeautifulSoup
 
+from .html_parser import read_html_file
+
 logger = logging.getLogger(__name__)
+
+_IGNORED_ANCHORS = frozenset({"multiview", "methods", "properties", "top", "homeidx"})
 
 class UsecaseParser:
     def __init__(self):
@@ -24,8 +28,7 @@ class UsecaseParser:
         """
         examples = []
         try:
-            with open(file_path, "r", encoding="iso-8859-1", errors="replace") as f:
-                html_content = f.read()
+            html_content = read_html_file(file_path)
         except Exception as e:
             logger.error(f"Failed to read {file_path}: {e}")
             return examples
@@ -54,7 +57,7 @@ class UsecaseParser:
             prev_a = pre.find_previous("a", attrs={"name": True})
             if prev_a and prev_a.get("name"):
                 raw_ctx = prev_a["name"].strip()
-                if raw_ctx not in ("multiview", "Methods", "Properties", "Top", "HomeIdx"):
+                if raw_ctx and raw_ctx.lower() not in _IGNORED_ANCHORS:
                     context_name = raw_ctx
                 
             examples.append({

@@ -3,18 +3,159 @@ HTML Parser Module for CATalyst.
 Extracts structured API metadata (Interfaces, Methods, Properties, Enums) from CATIA CHM HTML dumps.
 """
 
+import codecs
 import re
 import logging
 from pathlib import Path
-from typing import Dict, List, Any
+from typing import Any, Dict, List, Optional
 from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
+
+_META_CHARSET_RE = re.compile(
+    br'<meta\b[^>]*?\bcharset\s*=\s*["\']?\s*([A-Za-z0-9_.:-]+)',
+    re.IGNORECASE,
+)
+
+
+def read_html_file(file_path: Path) -> str:
+    """Read an HTML file using its declared <meta charset>, falling back to cp1252."""
+    raw = file_path.read_bytes()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+
+    encoding = "cp1252"
+    m = _META_CHARSET_RE.search(raw[:4096])
+    if m:
+        declared = m.group(1).decode("ascii", errors="ignore").strip()
+        if declared:
+            try:
+                codecs.lookup(declared)
+                encoding = declared
+            except LookupError:
+                encoding = "cp1252"
+
+    return raw.decode(encoding, errors="replace")
 
 _WS_RE = re.compile(r"\s+")
 _DANGLING_SEE_RE = re.compile(r"(?:\s*\(\s*see(?:\s+also)?|\s+The\s+created\s+[a-z]+)\s*$", re.IGNORECASE)
 _META_SECTION_DT_RE = re.compile(r"^(?:example|parameters|returns|see\s+also)\b", re.IGNORECASE)
 _META_INLINE_LABEL_RE = re.compile(r"^(?:example|see\s+also)\s*:?$", re.IGNORECASE)
+_DIR_BRACKET_INOUT_RE = re.compile(
+    r"\[\s*in\s*[,/]\s*out\s*\]|\[\s*inout\s*\]|\(\s*in\s*[,/]\s*out\s*\)|\(\s*inout\s*\)",
+    re.IGNORECASE,
+)
+_DIR_BRACKET_OUT_RE = re.compile(r"\[\s*out(?:\s*,\s*retval)?\s*\]|\(\s*out\s*\)", re.IGNORECASE)
+_DIR_BRACKET_IN_RE = re.compile(r"\[\s*in\s*\]|\(\s*in\s*\)", re.IGNORECASE)
+_DIR_LEAD_INOUT_RE = re.compile(r"^(?:in\s*[,/]\s*out|inout)\s*[:-]", re.IGNORECASE)
+_DIR_LEAD_OUT_RE = re.compile(r"^out\s*[:-]", re.IGNORECASE)
+_DIR_LEAD_IN_RE = re.compile(r"^in\s*[:-]", re.IGNORECASE)
+_DIR_SIG_INOUT_RE = re.compile(r"\b(?:in\s*[,/]\s*out|inout)\b", re.IGNORECASE)
+_DIR_SIG_OUT_RE = re.compile(r"\bout\b", re.IGNORECASE)
+_DIR_SIG_IN_RE = re.compile(r"\bin\b", re.IGNORECASE)
+_ACTIVATE_LINK_RE = re.compile(r"activateLink\(['\"]([^'\"]+)['\"]")
+
+
+def _extract_doc_direction(text: str) -> Optional[str]:
+    """Extract explicit parameter direction ([in], [out], [inout], [in, out]) from doc text."""
+    if not text:
+        return None
+    s = text.strip()
+    if _DIR_BRACKET_INOUT_RE.search(s) or _DIR_LEAD_INOUT_RE.match(s):
+        return "inout"
+    if _DIR_BRACKET_OUT_RE.search(s) or _DIR_LEAD_OUT_RE.match(s):
+        return "out"
+    if _DIR_BRACKET_IN_RE.search(s) or _DIR_LEAD_IN_RE.match(s):
+        return "in"
+    return None
+
+
+def _extract_signature_direction(text: str) -> Optional[str]:
+    """Extract explicit parameter direction (in, out, inout, [in, out]) from a signature slice."""
+    if not text:
+        return None
+    bracket_dir = _extract_doc_direction(text)
+    if bracket_dir:
+        return bracket_dir
+    if _DIR_SIG_INOUT_RE.search(text):
+        return "inout"
+    if _DIR_SIG_OUT_RE.search(text):
+        return "out"
+    if _DIR_SIG_IN_RE.search(text):
+        return "in"
+    return None
+
+
+def _node_text_without_scripts(node: Any) -> str:
+    """Return flattened text of a BS4 node excluding <script> tags."""
+    if node is None:
+        return ""
+    parts: List[str] = []
+    for desc in node.descendants:
+        if getattr(desc, "name", None) is None:
+            if desc.find_parent("script") is None:
+                parts.append(str(desc))
+    return _WS_RE.sub(" ", "".join(parts).replace("\xa0", " ")).strip()
+
+
+def _extract_param_sig_details(tt_tag: Any, prev_tt_tag: Any = None) -> tuple[str, Optional[str]]:
+    """
+    Extract (param_type, explicit_direction) for a <tt> parameter tag inside a method signature <table>.
+    Supports both multi-<td> Dassault CHM tables and single-<td> inline signatures.
+    """
+    p_type = "Any"
+    sig_dir: Optional[str] = None
+    td = tt_tag.find_parent("td")
+    if not td:
+        return p_type, sig_dir
+
+    prev_td = td.find_previous_sibling("td")
+    if prev_td is not None:
+        script_tag = prev_td.find("script")
+        if script_tag and script_tag.string:
+            t_match = _ACTIVATE_LINK_RE.search(script_tag.string)
+            if t_match:
+                p_type = t_match.group(1)
+        prev_txt = _node_text_without_scripts(prev_td)
+        if "(" in prev_txt:
+            prev_txt = prev_txt.rsplit("(", 1)[-1]
+        sig_dir = _extract_signature_direction(prev_txt)
+
+    # Also inspect slice inside `td` before `tt_tag` (after prev_tt_tag if in same <td>)
+    td_parts: List[str] = []
+    td_scripts: List[str] = []
+    seen_prev = prev_tt_tag is None or prev_tt_tag.find_parent("td") is not td
+    for desc in td.descendants:
+        if desc is tt_tag:
+            break
+        if not seen_prev:
+            if desc is prev_tt_tag:
+                seen_prev = True
+            continue
+        if getattr(desc, "name", None) == "script" and desc.string:
+            td_scripts.append(desc.string)
+        elif getattr(desc, "name", None) is None and desc.find_parent("script") is None:
+            if prev_tt_tag is None or desc.find_parent("tt") is not prev_tt_tag:
+                td_parts.append(str(desc))
+
+    td_slice = _WS_RE.sub(" ", "".join(td_parts).replace("\xa0", " "))
+    # Preserve comma inside bracketed [in, out] / (in, out) before splitting parameter separators
+    td_slice = re.sub(r"([\[(]\s*in)\s*,\s*(out\s*[\])])", r"\1/\2", td_slice, flags=re.I)
+    for delim in (",", "("):
+        if delim in td_slice:
+            td_slice = td_slice.rsplit(delim, 1)[-1]
+
+    if p_type == "Any" and td_scripts:
+        t_match = _ACTIVATE_LINK_RE.search(td_scripts[-1])
+        if t_match:
+            p_type = t_match.group(1)
+
+    if sig_dir is None:
+        sig_dir = _extract_signature_direction(td_slice.strip())
+
+    return p_type, sig_dir
 
 
 def _clean_text(text: str) -> str:
@@ -141,8 +282,8 @@ def _extract_member_text(node: Any) -> str:
 
 
 def _extract_member_doc(table_tag: Any) -> Dict[str, Any]:
-    """Extract sibling <dl><dd> description, parameter docs, and Returns notes for a member."""
-    doc: Dict[str, Any] = {"description": "", "returns_desc": "", "param_docs": {}}
+    """Extract sibling <dl><dd> description, parameter docs, direction tags, and Returns notes for a member."""
+    doc: Dict[str, Any] = {"description": "", "returns_desc": "", "param_docs": {}, "param_directions": {}}
     anchor = table_tag.find_parent("dt") or table_tag
 
     target_dl = None
@@ -178,8 +319,12 @@ def _extract_member_doc(table_tag: Any) -> Dict[str, Any]:
                 p_name = tt.get_text(strip=True)
                 p_dd = p_dt.find_next_sibling("dd")
                 p_desc = _extract_member_text(p_dd)
+                dt_tail = _clean_text(p_dt.get_text(" ", strip=True).replace(tt.get_text(" ", strip=True), "", 1))
+                p_dir = _extract_doc_direction(dt_tail) or _extract_doc_direction(p_desc)
                 if p_name and p_desc:
                     doc["param_docs"][p_name] = p_desc
+                if p_name and p_dir:
+                    doc["param_directions"][p_name] = p_dir
         elif "returns:" in dt_label:
             ret_dd = dt.find_next_sibling("dd")
             ret_text = _extract_member_text(ret_dd)
@@ -189,25 +334,37 @@ def _extract_member_doc(table_tag: Any) -> Dict[str, Any]:
     return doc
 
 
+def _extract_tail_type(tail: str) -> str:
+    am = re.search(r"activateLink\(['\"]([^'\"]+)['\"]", tail)
+    if am:
+        return am.group(1).strip()
+    plain = re.sub(r"<[^>]+>", " ", tail)
+    plain = re.sub(r"\(Read Only\)", "", plain, flags=re.I)
+    return _clean_text(plain)
+
+
 def _extract_return_type_from_table(table_tag: Any, default_type: str = "Any") -> str:
     """
-    Extract return/property type located strictly after ') As ' across the entire signature table.
+    Extract return/property type located strictly after ') As ' (or ' As ' for parentheseless
+    properties) across the entire signature table.
     Avoids misreading the first parameter's type on multi-row parameter tables.
     """
     table_html = str(table_tag)
     m = re.search(r"\)\s*As\s*(.+?)(?:</td>|</tr>|</table>)", table_html, re.S | re.I)
     if m:
-        tail = m.group(1)
-        am = re.search(r"activateLink\(['\"]([^'\"]+)['\"]", tail)
-        if am:
-            return am.group(1).strip()
-        plain = re.sub(r"<[^>]+>", " ", tail)
-        plain = re.sub(r"\(Read Only\)", "", plain, flags=re.I)
-        plain = _clean_text(plain)
-        if plain:
-            return plain
+        extracted = _extract_tail_type(m.group(1))
+        if extracted:
+            return extracted
 
-    # Fallback for simplified single-row templates without ') As'
+    # Parentheseless property signatures, e.g.: o Property Count As long (Read Only)
+    if not re.search(r"\([^)]*\bAs\b", table_html, re.I):
+        m_no_paren = re.search(r"\bAs\s+(.+?)(?:</td>|</tr>|</table>)", table_html, re.S | re.I)
+        if m_no_paren:
+            extracted = _extract_tail_type(m_no_paren.group(1))
+            if extracted:
+                return extracted
+
+    # Fallback for simplified single-row templates without 'As'
     tr = table_tag.find("tr")
     if tr:
         scripts = tr.find_all("script")
@@ -229,8 +386,7 @@ class CatiaHtmlParser:
 
     def parse_enum(self, file_path: Path) -> Dict[str, Any]:
         """Parses an enum_*.htm file into a structured dictionary."""
-        with open(file_path, "r", encoding="iso-8859-1", errors="replace") as f:
-            html_content = f.read()
+        html_content = read_html_file(file_path)
 
         soup = BeautifulSoup(html_content, "lxml")
         enum_data = {
@@ -311,13 +467,12 @@ class CatiaHtmlParser:
 
     def parse_interface(self, file_path: Path) -> Dict[str, Any]:
         """Parses an interface_*.htm file into a structured dictionary."""
-        with open(file_path, "r", encoding="iso-8859-1", errors="replace") as f:
-            html_content = f.read()
-
+        html_content = read_html_file(file_path)
         soup = BeautifulSoup(html_content, "lxml")
-        
-        framework = file_path.parent.name
-        
+        return self.parse_interface_soup(soup, framework=file_path.parent.name)
+
+    def parse_interface_soup(self, soup: BeautifulSoup, framework: str = "") -> Dict[str, Any]:
+        """Parses an already-constructed BeautifulSoup DOM for an interface_*.htm file."""
         interface_data = {
             "type": "interface",
             "name": "",
@@ -367,14 +522,14 @@ class CatiaHtmlParser:
             tr = table.find("tr")
             if not tr:
                 continue
-            
+
             text_content = tr.text.strip()
-            
+
             # Check for Property
             prop_match = self.property_pattern.search(text_content)
             if prop_match:
                 prop_name = prop_match.group(1)
-                is_readonly = "(Read Only)" in table.text
+                is_readonly = "(read only)" in table.text.lower()
                 prop_type = _extract_return_type_from_table(table, default_type="Any")
 
                 member_doc = _extract_member_doc(table)
@@ -391,7 +546,7 @@ class CatiaHtmlParser:
             if func_match:
                 func_type = func_match.group(1)  # Func or Sub
                 func_name = func_match.group(2)
-                
+
                 return_type = "void" if func_type == "Sub" else _extract_return_type_from_table(table, default_type="Any")
 
                 member_doc = _extract_member_doc(table)
@@ -399,25 +554,19 @@ class CatiaHtmlParser:
                 # Extract Parameters (iterate over all <tt> tags within the method's table)
                 params = []
                 tts = table.find_all("tt")
+                prev_tt = None
                 for tt in tts:
                     p_name = tt.text.strip()
-                    p_type = "Any"
-                    
-                    # The <script> containing the type is usually in the preceding <td>
-                    td = tt.find_parent("td")
-                    if td:
-                        prev_td = td.find_previous_sibling("td")
-                        if prev_td:
-                            script_tag = prev_td.find("script")
-                            if script_tag and script_tag.string:
-                                t_match = re.search(r"activateLink\(['\"]([^'\"]+)['\"]", script_tag.string)
-                                if t_match:
-                                    p_type = t_match.group(1)
-                                    
+                    p_type, sig_dir = _extract_param_sig_details(tt, prev_tt)
+                    prev_tt = tt
+
                     p_entry: Dict[str, Any] = {
                         "name": p_name,
                         "type": p_type,
                     }
+                    direction = sig_dir or member_doc["param_directions"].get(p_name)
+                    if direction:
+                        p_entry["direction"] = direction
                     if p_name in member_doc["param_docs"]:
                         p_entry["description"] = member_doc["param_docs"][p_name]
                     params.append(p_entry)

@@ -14,19 +14,22 @@ dependencies = [
     "lxml>=5.0.0",
     "tqdm>=4.66.0",
     "mcp>=1.0.0",
+    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0.0",
-    "pywin32>=306; sys_platform == 'win32'",
 ]
 
 [project.scripts]
 catalyst = "catalyst_cli:main"
+catalyst-mcp = "src.mcp.server:main"
+catalyst-build = "build:main"
+catalyst-build-docs = "build_docs:main"
 
 [tool.setuptools]
-py-modules = ["catalyst_cli"]
+py-modules = ["catalyst_cli", "build", "build_docs"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -40,3 +43,7 @@ markers = [
     "real_db: verification gate against locally built dist/catalyst.db and dist/local/catalyst_docs.db",
     "live_catia: live Windows COM / headless CNEXT sandbox smoke verification (opt-in)",
 ]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

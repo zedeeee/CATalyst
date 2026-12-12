@@ -26,6 +26,98 @@ def _has_extracted_html(output_dir: Path) -> bool:
     return False
 
 
+_SAFE_OUTPUT_DIR_NAMES = frozenset({"raw", "raw_html", "chm_raw", "chm_out", "unpacked"})
+
+
+def _is_within_dir(path: Path, parent: Path) -> bool:
+    try:
+        path.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_safe_output_dir(output_dir: Path) -> bool:
+    """Guard against deleting or overwriting root, home, project root, system, or arbitrary non-empty directories."""
+    resolved = output_dir.resolve()
+    home_dir = Path.home().resolve()
+    project_root = Path(__file__).resolve().parents[2]
+    cwd = Path.cwd().resolve()
+
+    if resolved == resolved.parent or len(resolved.parts) <= 1:
+        logger.error("Refusing unsafe CHM output directory (filesystem root): %s", resolved)
+        return False
+    if resolved == home_dir or resolved in home_dir.parents:
+        logger.error("Refusing unsafe CHM output directory (home or ancestor): %s", resolved)
+        return False
+    if resolved in (project_root, cwd):
+        logger.error("Refusing unsafe CHM output directory (project or working root): %s", resolved)
+        return False
+
+    tmp_root = Path(tempfile.gettempdir()).resolve()
+    in_temp = _is_within_dir(resolved, tmp_root) and resolved != tmp_root
+
+    if not in_temp:
+        if os.name == "nt":
+            sys_roots = [
+                Path(os.environ.get("WINDIR", r"C:\Windows")).resolve(),
+                Path(os.environ.get("ProgramFiles", r"C:\Program Files")).resolve(),
+                Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")).resolve(),
+                Path(os.environ.get("ProgramData", r"C:\ProgramData")).resolve(),
+            ]
+        else:
+            sys_roots = [
+                Path(p) for p in ("/bin", "/sbin", "/usr", "/etc", "/lib", "/var", "/opt", "/System", "/Applications")
+            ]
+        for sys_root in sys_roots:
+            if resolved == sys_root or resolved in sys_root.parents or _is_within_dir(resolved, sys_root):
+                logger.error("Refusing unsafe CHM output directory (system path): %s", resolved)
+                return False
+
+    if not resolved.exists():
+        return True
+
+    try:
+        entries = list(resolved.iterdir())
+    except OSError as exc:
+        logger.error("Cannot inspect CHM output directory %s: %s", resolved, exc)
+        return False
+
+    if not entries:
+        return True
+
+    has_gitkeep = (resolved / ".gitkeep").exists()
+    has_safe_name = resolved.name.lower() in _SAFE_OUTPUT_DIR_NAMES or (
+        resolved.parent.name.lower() == "data" and resolved.name.lower() == "raw"
+    )
+    has_prior_chm = (resolved / "generated").is_dir() or next(resolved.glob("*.htm*"), None) is not None
+
+    if not (has_gitkeep or has_safe_name or has_prior_chm or in_temp):
+        logger.error(
+            "Refusing to clear non-empty directory %s without .gitkeep or safe CHM output markers.",
+            resolved,
+        )
+        return False
+
+    return True
+
+
+def _has_valid_chm_output(output_dir: Path) -> bool:
+    """Verify extracted CHM output contains HTML and expected V5Automation index structure."""
+    if not _has_extracted_html(output_dir):
+        return False
+    if next(output_dir.rglob("jsTree.js"), None) is not None:
+        return True
+    if (output_dir / "generated").exists() or next(output_dir.rglob("interface_*.htm"), None) is not None:
+        logger.error("Incomplete CHM extraction in %s: missing required jsTree.js", output_dir)
+        return False
+    if (output_dir / "index.htm").is_file() or (output_dir / "index.html").is_file():
+        logger.warning("CHM extraction in %s contains root index HTML without jsTree.js.", output_dir)
+        return True
+    logger.error("Incomplete CHM extraction in %s: missing required jsTree.js", output_dir)
+    return False
+
+
 def _find_7z() -> Optional[str]:
     """
     Locate 7z / 7za / 7zz executable from:
@@ -119,11 +211,26 @@ def _unpack_with_7z(chm_path: Path, output_dir: Path, seven_zip: str) -> bool:
     """Extract CHM archive via 7-Zip (argv list, space-in-path safe for both source and target)."""
     cmd = [seven_zip, "x", str(chm_path), f"-o{output_dir}", "-y"]
     try:
-        process = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if _has_extracted_html(output_dir):
+        process = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300,
+            check=False,
+        )
+        if process.returncode != 0:
+            detail = (process.stderr or process.stdout or "").strip()
+            logger.error("7-Zip extraction failed with exit code %s: %s", process.returncode, detail)
+            return False
+        if _has_valid_chm_output(output_dir):
             return True
         if process.stderr:
             logger.debug("7z stderr: %s", process.stderr.strip())
+        return False
+    except subprocess.TimeoutExpired as e:
+        logger.error("7-Zip extraction timed out after %ss for %s", e.timeout, chm_path)
         return False
     except OSError as e:
         logger.debug("7z invocation failed: %s", e)
@@ -162,15 +269,21 @@ def _unpack_with_hh(chm_path: Path, output_dir: Path) -> bool:
             run_cwd = short_cwd
 
         try:
-            # Note: hh.exe might return non-zero exit codes even on success depending on the CHM build.
             process = subprocess.run(
                 [hh_bin, "-decompile", "out", "source.chm"],
                 cwd=run_cwd,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
                 check=False,
             )
-            if not _has_extracted_html(staged_out):
+            if process.returncode != 0:
+                detail = (process.stderr or process.stdout or "").strip()
+                logger.error("hh.exe extraction failed with exit code %s: %s", process.returncode, detail)
+                return False
+            if not _has_valid_chm_output(staged_out):
                 if process.stderr:
                     logger.debug("hh.exe stderr: %s", process.stderr.strip())
                 return False
@@ -183,7 +296,10 @@ def _unpack_with_hh(chm_path: Path, output_dir: Path) -> bool:
                     else:
                         target.unlink()
                 shutil.move(str(item), str(target))
-            return _has_extracted_html(output_dir)
+            return _has_valid_chm_output(output_dir)
+        except subprocess.TimeoutExpired as e:
+            logger.error("hh.exe extraction timed out after %ss for %s", e.timeout, chm_path)
+            return False
         except OSError as e:
             logger.debug("hh.exe invocation failed: %s", e)
             return False
@@ -290,12 +406,11 @@ def unpack_chm(
         logger.error(f"Invalid CHM file: {chm_path}")
         return False
 
-    # Prevent accidental deletion if the output dir is the root or critical path
-    if output_dir.exists() and len(list(output_dir.iterdir())) > 0:
-        # Check for a specific gitkeep to know it's our managed dir
-        if not (output_dir / ".gitkeep").exists():
-            logger.warning(f"Output directory {output_dir} is not empty and lacks .gitkeep. Proceeding with caution.")
+    if not _is_safe_output_dir(output_dir):
+        return False
 
+    # Clear managed output directory before extraction
+    if output_dir.exists() and len(list(output_dir.iterdir())) > 0:
         logger.info(f"Clearing existing output directory contents: {output_dir}")
         for item in output_dir.iterdir():
             if item.name == ".gitkeep":

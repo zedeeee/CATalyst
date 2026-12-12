@@ -14,6 +14,59 @@ from urllib.parse import unquote
 
 from lxml import html as lxml_html
 
+from src.engine.text_utils import expand_camel_tokens
+
+_WORKER_SAMPLE_LOOKUP: Dict[str, Dict[str, str]] = {}
+
+
+def init_doc_html_worker(sample_lookup: Optional[Dict[str, Dict[str, str]]]) -> None:
+    """ProcessPoolExecutor initializer that binds the read-only sample lookup once per worker."""
+    global _WORKER_SAMPLE_LOOKUP
+    _WORKER_SAMPLE_LOOKUP = sample_lookup or {}
+
+
+def extract_sections_toc(body_text: str) -> List[Dict[str, Any]]:
+    """Parse Markdown H1-H4 headings (outside fenced code blocks) into an indexed TOC."""
+    if not body_text:
+        return []
+    lines = body_text.splitlines()
+    raw_headings: List[Tuple[int, int, str]] = []
+    in_fence = False
+    for idx, ln in enumerate(lines):
+        stripped = ln.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = re.match(r"^(#{1,4})\s+(.+)$", stripped)
+        if m:
+            raw_headings.append((idx, len(m.group(1)), m.group(2).strip()))
+
+    toc: List[Dict[str, Any]] = []
+    total = len(lines)
+    for pos, (start_idx, level, title) in enumerate(raw_headings):
+        next_start = raw_headings[pos + 1][0] if pos + 1 < len(raw_headings) else total
+        hier_end = total
+        for j in range(pos + 1, len(raw_headings)):
+            if raw_headings[j][1] <= level:
+                hier_end = raw_headings[j][0]
+                break
+        slice_text = "\n".join(lines[start_idx:hier_end]).strip()
+        own_text = "\n".join(lines[start_idx:next_start]).strip()
+        toc.append(
+            {
+                "index": pos + 1,
+                "level": level,
+                "title": title,
+                "line_start": start_idx + 1,
+                "line_end": hier_end,
+                "char_count": len(slice_text),
+                "own_chars": len(own_text),
+            }
+        )
+    return toc
+
 # Directories inside Bxxdoc/English/online that are pure assets or already covered by catalyst.db
 SKIP_TOP_DIRS = {
     "icons_C2",
@@ -95,10 +148,58 @@ _NOISE_NLS_VALUES = {
     "save",
 }
 
+_NOISE_ZH_NLS_VALUES = {
+    "确定",
+    "取消",
+    "应用",
+    "关闭",
+    "帮助",
+    "是",
+    "否",
+    "浏览",
+    "浏览...",
+    "预览",
+    "重置",
+    "默认",
+    "无",
+    "全部",
+    "名称",
+    "名称:",
+    "名称：",
+    "类型",
+    "类型:",
+    "类型：",
+    "值",
+    "值:",
+    "值：",
+    "更多...",
+    "添加",
+    "删除",
+    "移除",
+    "编辑",
+    "新建",
+    "打开",
+    "保存",
+}
+
 _OPTION_FILE_RE = re.compile(
     r"(?i)(?:Option|Setting|ToolsOptions|Cui|Cust|Pref|Env|Catalog|DLName|Drafting|Assembly|Part|Knowledge)"
 )
-_NLS_KV_RE = re.compile(r'^\s*([A-Za-z0-9_.\-/]+)\s*=\s*"((?:[^"\\]|\\.)*)"\s*;?\s*$')
+_SETTING_ATT_RE = re.compile(r"\b([A-Za-z][A-Za-z0-9_]*SettingAtt)\b")
+_CATSETTINGS_FILE_RE = re.compile(r"\b([A-Za-z0-9_.-]+)\.CATSettings\b", re.IGNORECASE)
+_SETTING_REPO_RE = re.compile(
+    r"(?:Setting\s+Repository|SettingRepository|Repository)\s*[:=]\s*`?([A-Za-z0-9_.-]+)`?",
+    re.IGNORECASE,
+)
+_XML_SET_REPO_RE = re.compile(
+    r"CATBat(?:Gen|Imp)XMLSet(?:\.exe)?\s+\S+\s+([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_REPOS = frozenset(
+    {"reponame", "repositoryname", "repo", "name", "filename", "file", "setting", "settings", "outdir", "xmlfile"}
+)
+_NLS_KEY_RE = re.compile(r"^[A-Za-z0-9_.\-/]+$")
+_NLS_QUOTED_SEG_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
 _WS_RE = re.compile(r"\s+")
 _MULTI_NL_RE = re.compile(r"\n{3,}")
 _MENTIONED_FILE_RE = re.compile(
@@ -125,15 +226,16 @@ def normalize_doc_root(path: Optional[Path]) -> Optional[Path]:
 
 
 def normalize_install_root(path: Optional[Path]) -> Optional[Path]:
-    """Allow passing either Bxx or Bxx/win_b64. Safe against unreachable SMB/UNC."""
+    """Allow passing either Bxx, Bxx/win_b64, or Bxx/intel_a. Safe against unreachable SMB/UNC."""
     if not path:
         return None
     p = Path(path)
     try:
         if not p.exists():
             return None
-        if (p / "win_b64").is_dir():
-            return (p / "win_b64").resolve()
+        for arch_dir in ("win_b64", "intel_a"):
+            if (p / arch_dir).is_dir():
+                return (p / arch_dir).resolve()
         return p.resolve()
     except OSError:
         return None
@@ -616,21 +718,30 @@ def _resolve_rel_href(rel_parent: Path, raw_href: str) -> Optional[str]:
     return norm
 
 
-def parse_doc_html_task(
-    args: Tuple[str, str, str, str, str, str, Dict[str, str]]
-) -> Optional[Dict[str, Any]]:
+def parse_doc_html_task_with_status(
+    args: Tuple[Any, ...]
+) -> Tuple[str, Optional[Dict[str, Any]]]:
     """
-    Top-level picklable worker for ProcessPoolExecutor.
-    args = (abs_path_str, rel_path_posix, module, category, solution, product_name, mod_sample_map)
+    Top-level picklable worker for ProcessPoolExecutor returning (status, payload)
+    where status is 'ok', 'skipped', or 'failed'.
+    Accepts either:
+    - 6-tuple: (abs_path_str, rel_path_posix, module, category, solution, product_name)
+      using process-local _WORKER_SAMPLE_LOOKUP initialized via init_doc_html_worker()
+    - Legacy 7-tuple: (..., mod_sample_map)
     """
-    abs_path_str, rel_path, module, category, solution, product_name, mod_sample_map = args
+    if len(args) == 6:
+        abs_path_str, rel_path, module, category, solution, product_name = args
+        mod_sample_map = _WORKER_SAMPLE_LOOKUP.get(module, {})
+    else:
+        abs_path_str, rel_path, module, category, solution, product_name, mod_sample_map = args
+
     fp = Path(abs_path_str)
     try:
         raw_bytes = fp.read_bytes()
     except OSError:
-        return None
+        return ("failed", None)
     if not raw_bytes:
-        return None
+        return ("skipped", None)
 
     try:
         html_text = raw_bytes.decode("utf-8")
@@ -640,10 +751,10 @@ def parse_doc_html_task(
     try:
         doc = lxml_html.fromstring(html_text)
     except Exception:
-        return None
+        return ("failed", None)
 
     if doc.xpath(".//frameset"):
-        return None
+        return ("skipped", None)
 
     title_nodes = doc.xpath(".//title/text()")
     title = _clean_inline(" ".join(title_nodes))
@@ -716,15 +827,17 @@ def parse_doc_html_task(
             continue
         if any(m in src_low for m in SKIP_IMG_MARKERS):
             continue
+        if src.startswith("/") or src_low.startswith(("http://", "https://", "data:")):
+            continue
         norm_img = os.path.normpath(str(rel_parent / src)).replace("\\", "/")
-        if not norm_img.startswith("..") and norm_img not in images:
+        if not norm_img.startswith(("..", "/")) and norm_img not in images:
             images.append(norm_img)
 
     body_nodes = doc.xpath(".//body")
     body_root = body_nodes[0] if body_nodes else doc
     body_text = _node_to_markdown(body_root)
     if not body_text or len(body_text) < 20:
-        return None
+        return ("skipped", None)
 
     # Resolve sample filenames explicitly mentioned in prose against this module's samples/
     if mod_sample_map:
@@ -736,35 +849,55 @@ def parse_doc_html_task(
                 linked_files.append(matched_rel)
 
     final_category = "options" if options_anchors else category
+    ix_kw_str = "; ".join(ix_keywords)
+    opt_anc_str = "; ".join(options_anchors)
+    headings_str = " | ".join(headings_list[:20])
+    camel_tokens = expand_camel_tokens(
+        " ".join(part for part in (title, ix_kw_str, opt_anc_str, headings_str, module, product_name) if part)
+    )
+    sections_toc = extract_sections_toc(body_text)
 
-    return {
-        "doc_id": rel_path,
-        "module": module,
-        "solution": solution,
-        "product_name": product_name,
-        "category": final_category,
-        "title": title,
-        "ix_keywords": "; ".join(ix_keywords),
-        "options_anchors": "; ".join(options_anchors),
-        "headings": " | ".join(headings_list[:20]),
-        "summary": " ".join(summaries[:2]),
-        "warnings": "\n".join(warnings[:6]),
-        "body_text": body_text,
-        "images": images[:20],
-        "linked_docs": linked_docs[:25],
-        "linked_files": linked_files[:25],
-    }
+    return (
+        "ok",
+        {
+            "doc_id": rel_path,
+            "module": module,
+            "solution": solution,
+            "product_name": product_name,
+            "category": final_category,
+            "title": title,
+            "ix_keywords": ix_kw_str,
+            "options_anchors": opt_anc_str,
+            "headings": headings_str,
+            "summary": " ".join(summaries[:2]),
+            "warnings": "\n".join(warnings[:6]),
+            "body_text": body_text,
+            "images": images[:20],
+            "linked_docs": linked_docs[:25],
+            "linked_files": linked_files[:25],
+            "camel_tokens": camel_tokens,
+            "sections_toc": sections_toc,
+        },
+    )
+
+
+def parse_doc_html_task(
+    args: Tuple[Any, ...]
+) -> Optional[Dict[str, Any]]:
+    """Backwards-compatible wrapper returning parsed dict or None."""
+    status, payload = parse_doc_html_task_with_status(args)
+    return payload if status == "ok" else None
 
 
 def iter_doc_html_tasks(
     doc_root: Path,
     toc_map: Dict[str, Tuple[str, str]],
-    sample_lookup: Dict[str, Dict[str, str]],
+    sample_lookup: Optional[Dict[str, Dict[str, str]]] = None,
     only_modules: Optional[Iterable[str]] = None,
-) -> List[Tuple[str, str, str, str, str, str, Dict[str, str]]]:
+) -> List[Tuple[Any, ...]]:
     """Collect candidate HTML files across doc_root, skipping navigation frames and assets."""
     module_filter = {m.strip().lower() for m in (only_modules or []) if m.strip()}
-    tasks: List[Tuple[str, str, str, str, str, str, Dict[str, str]]] = []
+    tasks: List[Tuple[Any, ...]] = []
 
     for child in sorted(doc_root.iterdir(), key=lambda p: p.name):
         if not child.is_dir():
@@ -776,7 +909,7 @@ def iter_doc_html_tasks(
         if cls is None:
             continue
         category, solution, product_name = cls
-        mod_samples = sample_lookup.get(mod, {})
+        mod_samples = sample_lookup.get(mod, {}) if sample_lookup is not None else None
 
         for root, dirs, files in os.walk(child):
             dirs[:] = [
@@ -793,11 +926,141 @@ def iter_doc_html_tasks(
                     continue
                 fp = rp / fn
                 rel_posix = fp.relative_to(doc_root).as_posix()
-                tasks.append((str(fp), rel_posix, mod, category, solution, product_name, mod_samples))
+                if mod_samples is None:
+                    tasks.append((str(fp), rel_posix, mod, category, solution, product_name))
+                else:
+                    tasks.append((str(fp), rel_posix, mod, category, solution, product_name, mod_samples))
     return tasks
 
 
-def parse_catnls_file(fp: Path) -> List[Tuple[str, str, str, int]]:
+def _strip_trailing_line_comment(line: str) -> str:
+    """Strip trailing // comments outside double quotes."""
+    in_quote = False
+    escaped = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_quote = not in_quote
+        elif not in_quote and ch == "/" and i + 1 < len(line) and line[i + 1] == "/":
+            return line[:i]
+        i += 1
+    return line
+
+
+def _has_unclosed_quote(text: str) -> bool:
+    in_quote = False
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            in_quote = not in_quote
+    return in_quote
+
+
+def _parse_nls_statement(stmt: str) -> Optional[Tuple[str, str]]:
+    """Parse a complete CATNls/CATRsc statement into (key, unescaped_value)."""
+    cleaned_stmt = _strip_trailing_line_comment(stmt).strip()
+    if "=" not in cleaned_stmt:
+        return None
+    key_part, rhs = cleaned_stmt.split("=", 1)
+    key = key_part.strip()
+    if not key or not _NLS_KEY_RE.match(key):
+        return None
+    rhs_clean = rhs.strip()
+    if rhs_clean.endswith(";"):
+        rhs_clean = rhs_clean[:-1].strip()
+    segments = _NLS_QUOTED_SEG_RE.findall(rhs_clean)
+    if not segments:
+        return None
+    leftover = _NLS_QUOTED_SEG_RE.sub("", rhs_clean)
+    leftover = leftover.replace("+", "").replace("\\", "").strip()
+    if leftover:
+        return None
+    raw_val = "".join(segments)
+    raw_val = raw_val.replace("\\\r\n", " ").replace("\\\n", " ")
+    val = raw_val.replace('\\"', '"').replace("\\n", " ").strip()
+    val = _clean_inline(val)
+    return (key, val) if val else None
+
+
+def _iter_nls_statements(content: str) -> List[Tuple[str, str]]:
+    """Iterate logical Key = \"...\" statements across single and multi-line continuations."""
+    results: List[Tuple[str, str]] = []
+    buf = ""
+
+    def _flush() -> None:
+        nonlocal buf
+        if buf:
+            parsed = _parse_nls_statement(buf)
+            if parsed:
+                results.append(parsed)
+            buf = ""
+
+    for raw_line in content.splitlines():
+        if buf and _has_unclosed_quote(buf):
+            buf += "\n" + raw_line
+            if not _has_unclosed_quote(buf):
+                buf = _strip_trailing_line_comment(buf).strip()
+                if buf.endswith(";"):
+                    _flush()
+            continue
+
+        stripped = _strip_trailing_line_comment(raw_line).strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if buf:
+            buf_tail = buf.rstrip()
+            if stripped.startswith(('"', "+")) or buf_tail.endswith(("=", "+", "\\")):
+                if buf_tail.endswith("\\"):
+                    buf = buf_tail[:-1].rstrip() + " " + stripped
+                else:
+                    buf = buf_tail + " " + stripped
+                if not _has_unclosed_quote(buf):
+                    buf = _strip_trailing_line_comment(buf).strip()
+                    if buf.endswith(";"):
+                        _flush()
+                continue
+            _flush()
+
+        if "=" not in stripped:
+            continue
+        buf = stripped
+        if not _has_unclosed_quote(buf) and buf.rstrip().endswith(";"):
+            _flush()
+
+    _flush()
+    return results
+
+
+def _decode_nls_bytes(raw: bytes, prefer_cjk: bool = False) -> str:
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return raw.decode("utf-16", errors="replace")
+    encodings = (
+        ("utf-8-sig", "utf-8", "gb18030", "gbk", "cp1252")
+        if prefer_cjk
+        else ("utf-8-sig", "utf-8", "cp1252", "gbk")
+    )
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_catnls_file(fp: Path, prefer_cjk: bool = False) -> List[Tuple[str, str, str, int]]:
     """Parse a single .CATNls file into rows: (file_stem, nls_key, text, is_option_file)."""
     try:
         raw = fp.read_bytes()
@@ -806,37 +1069,298 @@ def parse_catnls_file(fp: Path) -> List[Tuple[str, str, str, int]]:
     if not raw:
         return []
 
-    for enc in ("utf-8-sig", "utf-8", "cp1252", "gbk"):
-        try:
-            content = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        content = raw.decode("utf-8", errors="replace")
-
+    content = _decode_nls_bytes(raw, prefer_cjk=prefer_cjk)
     stem = fp.stem
     is_opt = 1 if _OPTION_FILE_RE.search(stem) else 0
     rows: List[Tuple[str, str, str, int]] = []
+    min_len = 1 if prefer_cjk else 3
 
-    for line in content.splitlines():
-        s = line.strip()
-        if not s or s.startswith("//") or s.startswith("#") or "=" not in s:
+    for key, val in _iter_nls_statements(content):
+        if len(val) < min_len:
             continue
-        m = _NLS_KV_RE.match(s)
-        if not m:
+        if val.lower() in _NOISE_NLS_VALUES or (prefer_cjk and val in _NOISE_ZH_NLS_VALUES):
             continue
-        key = m.group(1).strip()
-        val = m.group(2).replace('\\"', '"').replace("\\n", " ").strip()
-        val = _clean_inline(val)
-        if len(val) < 3:
-            continue
-        if val.lower() in _NOISE_NLS_VALUES:
+        if prefer_cjk and len(val) < 3 and not any("\u4e00" <= ch <= "\u9fff" for ch in val):
             continue
         row_opt = 1 if (is_opt or ".LongHelp" in key or ".ShortHelp" in key or "Option" in key) else 0
         rows.append((stem, key, val, row_opt))
 
     return rows
+
+
+def _format_options_path(options_anchors: str, title: str) -> str:
+    """Convert ToolsOptions.A.B anchor into readable 'A > B' path, falling back to page title."""
+    raw = (options_anchors or "").strip()
+    if raw:
+        first = raw.split(";", 1)[0].strip()
+        for prefix in ("ToolsOptions.", "Options."):
+            if first.startswith(prefix):
+                first = first[len(prefix) :]
+                break
+        parts = [p.strip() for p in first.split(".") if p.strip()]
+        if parts:
+            return " > ".join(parts)
+    return (title or "").strip()
+
+
+def _dedup_preserve_order(items: Iterable[str]) -> List[str]:
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in items:
+        s = (item or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low not in seen:
+            seen.add(low)
+            out.append(s)
+    return out
+
+
+def extract_setting_controllers_from_doc(
+    doc_id: str,
+    module: str,
+    category: str,
+    title: str,
+    options_anchors: str,
+    headings: str,
+    body_text: str,
+) -> List[Dict[str, str]]:
+    """
+    Extract *SettingAtt COM controller <-> .CATSettings repository <-> Tools > Options mappings
+    from CAAScrSettings, options, or Automation documentation pages.
+    """
+    is_caascr_settings = (module or "").strip().lower() == "caascrsettings"
+    combined = "\n".join(p for p in (title, headings, body_text) if p)
+    if not combined and not is_caascr_settings:
+        return []
+
+    raw_atts = [m.group(1) for m in _SETTING_ATT_RE.finditer(combined)]
+    setting_atts = _dedup_preserve_order(a for a in raw_atts if len(a) > len("SettingAtt"))
+
+    raw_repos: List[str] = []
+    for pat in (_CATSETTINGS_FILE_RE, _SETTING_REPO_RE, _XML_SET_REPO_RE):
+        for m in pat.finditer(combined):
+            cand = m.group(1).strip().rstrip(".,;:")
+            if cand and cand.lower() not in _PLACEHOLDER_REPOS and not cand.startswith("<"):
+                raw_repos.append(cand)
+    repos = _dedup_preserve_order(raw_repos)
+
+    if is_caascr_settings and not repos:
+        stem = Path(doc_id).stem
+        stem_low = stem.lower()
+        if not any(tok in stem_low for tok in ("toc", "index", "default")) and (
+            setting_atts or options_anchors or "setting" in combined.lower() or "repository" in combined.lower()
+        ):
+            repos = [stem]
+
+    if not setting_atts and not repos:
+        return []
+
+    source = "caascr_settings" if is_caascr_settings else ("options_doc" if category == "options" else "doc_page")
+    opt_path = _format_options_path(options_anchors, title)
+    xml_note = (
+        "XML roundtrip via CATBatGenXMLSet / CATBatImpXMLSet"
+        if "catbat" in combined.lower() or repos
+        else ""
+    )
+
+    records: List[Dict[str, str]] = []
+    if setting_atts and repos:
+        if len(repos) == 1:
+            for att in setting_atts:
+                records.append(
+                    {
+                        "setting_att": att,
+                        "repository_name": repos[0],
+                        "catsettings_file": f"{repos[0]}.CATSettings",
+                        "options_path": opt_path,
+                        "nls_file_stem": "",
+                        "doc_id": doc_id,
+                        "source": source,
+                        "notes": xml_note,
+                    }
+                )
+        elif len(setting_atts) == 1:
+            att = setting_atts[0]
+            att_base = att[: -len("SettingAtt")].lower()
+            matched_repos = [r for r in repos if att_base and (att_base in r.lower() or r.lower() in att_base)]
+            for repo in (matched_repos or repos):
+                records.append(
+                    {
+                        "setting_att": att,
+                        "repository_name": repo,
+                        "catsettings_file": f"{repo}.CATSettings",
+                        "options_path": opt_path,
+                        "nls_file_stem": "",
+                        "doc_id": doc_id,
+                        "source": source,
+                        "notes": xml_note,
+                    }
+                )
+        else:
+            paired_repos: Set[str] = set()
+            for att in setting_atts:
+                att_base = att[: -len("SettingAtt")].lower()
+                hit_repo = ""
+                for repo in repos:
+                    if att_base and (att_base in repo.lower() or repo.lower() in att_base):
+                        hit_repo = repo
+                        paired_repos.add(repo.lower())
+                        break
+                records.append(
+                    {
+                        "setting_att": att,
+                        "repository_name": hit_repo,
+                        "catsettings_file": f"{hit_repo}.CATSettings" if hit_repo else "",
+                        "options_path": opt_path,
+                        "nls_file_stem": "",
+                        "doc_id": doc_id,
+                        "source": source,
+                        "notes": xml_note if hit_repo else "",
+                    }
+                )
+            for repo in repos:
+                if repo.lower() not in paired_repos:
+                    records.append(
+                        {
+                            "setting_att": "",
+                            "repository_name": repo,
+                            "catsettings_file": f"{repo}.CATSettings",
+                            "options_path": opt_path,
+                            "nls_file_stem": "",
+                            "doc_id": doc_id,
+                            "source": source,
+                            "notes": xml_note,
+                        }
+                    )
+    elif setting_atts:
+        for att in setting_atts:
+            records.append(
+                {
+                    "setting_att": att,
+                    "repository_name": "",
+                    "catsettings_file": "",
+                    "options_path": opt_path,
+                    "nls_file_stem": "",
+                    "doc_id": doc_id,
+                    "source": source,
+                    "notes": "",
+                }
+            )
+    else:
+        for repo in repos:
+            records.append(
+                {
+                    "setting_att": "",
+                    "repository_name": repo,
+                    "catsettings_file": f"{repo}.CATSettings",
+                    "options_path": opt_path,
+                    "nls_file_stem": "",
+                    "doc_id": doc_id,
+                    "source": source,
+                    "notes": xml_note or "No COM SettingAtt found; use CATBatGenXMLSet / CATBatImpXMLSet.",
+                }
+            )
+
+    return records
+
+
+def extract_setting_controllers_from_catnls(
+    entries: Iterable[Tuple[str, str, str, int]],
+) -> List[Dict[str, str]]:
+    """Extract *SettingAtt / *.CATSettings / CATBatGenXMLSet metadata mentioned in CATNls catalogs."""
+    records: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for stem, key, val, _is_opt in entries:
+        stem_str = (stem or "").strip()
+        probe = f"{stem_str} {key} {val}"
+        atts = _dedup_preserve_order(
+            a for a in (m.group(1) for m in _SETTING_ATT_RE.finditer(probe)) if len(a) > len("SettingAtt")
+        )
+        repos = _dedup_preserve_order(
+            m.group(1).strip().rstrip(".,;:")
+            for pat in (_CATSETTINGS_FILE_RE, _XML_SET_REPO_RE)
+            for m in pat.finditer(probe)
+            if m.group(1).strip().lower() not in _PLACEHOLDER_REPOS
+        )
+        if not atts and not repos:
+            continue
+        for att in (atts or [""]):
+            for repo in (repos or [""]):
+                dedup = (att.lower(), repo.lower(), stem_str.lower())
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                records.append(
+                    {
+                        "setting_att": att,
+                        "repository_name": repo,
+                        "catsettings_file": f"{repo}.CATSettings" if repo else "",
+                        "options_path": val if ".Title" in key else "",
+                        "nls_file_stem": stem_str,
+                        "doc_id": "",
+                        "source": "catnls",
+                        "notes": "Mapped from CATNls catalog entry",
+                    }
+                )
+    return records
+
+
+def _norm_setting_token(name: str) -> str:
+    s = (name or "").strip().lower()
+    for prefix in ("catcui", "catmmu", "cat", "cui"):
+        if s.startswith(prefix) and len(s) > len(prefix) + 3:
+            s = s[len(prefix) :]
+            break
+    for suffix in ("settingatt", "optioneditor", "options", "option", "settings", "setting", "opt"):
+        if s.endswith(suffix) and len(s) > len(suffix) + 3:
+            s = s[: -len(suffix)]
+            break
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def link_catnls_stems_to_controllers(
+    controllers: List[Dict[str, str]],
+    option_stems: Iterable[str],
+) -> List[Dict[str, str]]:
+    """Populate nls_file_stem on setting_controllers rows by matching against option CATNls stems."""
+    stems = _dedup_preserve_order(option_stems)
+    if not stems or not controllers:
+        return controllers
+
+    exact_map = {st.lower(): st for st in stems}
+    norm_pairs = [(st, _norm_setting_token(st)) for st in stems]
+
+    for rec in controllers:
+        if rec.get("nls_file_stem"):
+            continue
+        candidates = [
+            rec.get("repository_name", ""),
+            (rec.get("setting_att", "") or "")[: -len("SettingAtt")]
+            if (rec.get("setting_att", "") or "").lower().endswith("settingatt")
+            else rec.get("setting_att", ""),
+        ]
+        matched = ""
+        for cand in candidates:
+            cand_low = cand.strip().lower()
+            if not cand_low:
+                continue
+            if cand_low in exact_map:
+                matched = exact_map[cand_low]
+                break
+            cand_norm = _norm_setting_token(cand)
+            if len(cand_norm) < 4:
+                continue
+            for orig_stem, stem_norm in norm_pairs:
+                if len(stem_norm) >= 4 and (cand_norm == stem_norm or cand_norm in stem_norm or stem_norm in cand_norm):
+                    matched = orig_stem
+                    break
+            if matched:
+                break
+        if matched:
+            rec["nls_file_stem"] = matched
+    return controllers
 
 
 def classify_catnls_entry(file_stem: str, nls_key: str, is_option_file: int) -> str:
@@ -864,29 +1388,11 @@ def parse_catrsc_file(fp: Path) -> List[Tuple[str, str, str, int, str]]:
     if not raw:
         return []
 
-    for enc in ("utf-8-sig", "utf-8", "cp1252", "gbk"):
-        try:
-            content = raw.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    else:
-        content = raw.decode("utf-8", errors="replace")
-
+    content = _decode_nls_bytes(raw)
     stem = fp.stem
     rows: List[Tuple[str, str, str, int, str]] = []
-    for line in content.splitlines():
-        s = line.strip()
-        if not s or s.startswith("//") or s.startswith("#") or ".Accelerator" not in s or "=" not in s:
-            continue
-        m = _NLS_KV_RE.match(s)
-        if not m:
-            continue
-        key = m.group(1).strip()
+    for key, val in _iter_nls_statements(content):
         if not key.lower().endswith(".accelerator"):
-            continue
-        val = _clean_inline(m.group(2).replace('\\"', '"'))
-        if not val:
             continue
         rows.append((stem, key, val, 0, "accelerator"))
     return rows
@@ -897,7 +1403,14 @@ def _decode_text_file(fp: Path) -> Optional[str]:
         raw = fp.read_bytes()
     except OSError:
         return None
-    if not raw or b"\x00" in raw[:4096]:
+    if not raw:
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:4096]:
         return None
     for enc in ("utf-8-sig", "utf-8", "gbk", "cp1252"):
         try:

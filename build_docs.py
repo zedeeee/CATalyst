@@ -9,9 +9,14 @@ from __future__ import annotations
 
 import argparse
 import logging
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Optional
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.engine.local_config import (
     LOCAL_PATHS_CONFIG,
@@ -37,7 +42,51 @@ from src.parser.docs_parser import (
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent
+
+def _read_core_db_release(core_db_path: Optional[Path]) -> str:
+    """Read core_meta.catia_release from catalyst.db if present, else ''."""
+    if not core_db_path or not core_db_path.is_file():
+        return ""
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(core_db_path)
+        cur = conn.cursor()
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='core_meta'")
+        if not cur.fetchone():
+            return ""
+        cur.execute("SELECT value FROM core_meta WHERE key = 'catia_release'")
+        row = cur.fetchone()
+        return (row[0] or "").strip() if row else ""
+    except sqlite3.Error:
+        return ""
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _warn_if_release_mismatch(core_db_path: Optional[Path], target_release: str) -> None:
+    """Emit a clear warning when catalyst.db and target doc_root belong to different CATIA releases."""
+    core_release = _read_core_db_release(core_db_path)
+    norm_core = core_release.strip().upper()
+    norm_target = (target_release or "").strip().upper()
+    if norm_core and norm_core != "UNKNOWN" and norm_target and norm_target != "UNKNOWN" and norm_core != norm_target:
+        logger.warning(
+            "[VERSION MISMATCH WARNING] Core API DB (%s) was built for CATIA %s, "
+            "but current docs build targets %s. Mixing releases may cause API/documentation drift.",
+            core_db_path,
+            core_release,
+            target_release,
+        )
+
+
+def _configure_stdio_utf8() -> None:
+    """Avoid Windows GBK console encoding crashes when printing Unicode output."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 def _prompt_path_interactive(label: str, normalizer, allow_http: bool = False):
@@ -97,6 +146,7 @@ def run_docs_smoke_test(db_path: Path) -> None:
 
 
 def main() -> None:
+    _configure_stdio_utf8()
     parser = argparse.ArgumentParser(
         description="Build or configure local CATalyst offline documentation DB (dist/local/catalyst_docs.db)."
     )
@@ -124,6 +174,11 @@ def main() -> None:
         "--modules",
         default="",
         help="Optional comma-separated module dirs to index (e.g. cceug_C2,bascuctg_C2). Omit for full build.",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Allow --modules partial build to overwrite an existing output database.",
     )
     parser.add_argument(
         "--workers",
@@ -210,6 +265,14 @@ def main() -> None:
         )
         sys.exit(1)
 
+    from src.engine.db import resolve_db_path
+
+    try:
+        core_db_path: Optional[Path] = resolve_db_path()
+    except FileNotFoundError:
+        core_db_path = None
+    _warn_if_release_mismatch(core_db_path, rel_hint)
+
     logger.info("====================================================")
     logger.info("  CATalyst Offline Documentation Extension Builder  ")
     logger.info("====================================================")
@@ -238,6 +301,15 @@ def main() -> None:
         return
 
     only_modules = [m.strip() for m in args.modules.split(",") if m.strip()] if args.modules else None
+    output_db_path = Path(args.output)
+    if only_modules and output_db_path.exists() and not args.overwrite:
+        logger.error(
+            "Refusing to overwrite existing %s with partial --modules build (%s). "
+            "Pass --overwrite to replace the full DB, or specify a separate --output path.",
+            output_db_path,
+            ", ".join(only_modules),
+        )
+        sys.exit(1)
     if only_modules:
         logger.info(f"  Modules Only : {', '.join(only_modules)}")
 
@@ -254,18 +326,28 @@ def main() -> None:
         only_modules=only_modules,
         workers=effective_workers,
     )
-    summary = builder.build()
 
-    try:
-        from src.engine.linkage_builder import LinkageBuilder
-        linkage_res = LinkageBuilder(docs_db_path=summary["output_db"]).build_linkages()
+    from src.engine.linkage_builder import LinkageBuilder
+
+    if core_db_path is None:
+        core_db_path = resolve_db_path()
+
+    def _build_linkages_before_commit(tmp_docs_db: Path) -> None:
+        linkage_res = LinkageBuilder(
+            core_db_path=core_db_path,
+            docs_db_path=tmp_docs_db,
+        ).build_linkages()
         logger.info(
             f"Built {linkage_res['total_links']} official API code linkages "
             f"({linkage_res['linked_interfaces']} interfaces, {linkage_res['linked_members']} members) "
             f"in {linkage_res['elapsed_seconds']}s."
         )
+
+    try:
+        summary = builder.build(post_build_hook=_build_linkages_before_commit)
     except Exception as e:
-        logger.warning(f"Linkage build step skipped or failed: {e}")
+        logger.error(f"Offline docs build or linkage generation failed: {e}")
+        sys.exit(1)
 
     if not args.skip_smoke_test and not only_modules:
         run_docs_smoke_test(Path(summary["output_db"]))
