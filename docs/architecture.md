@@ -51,10 +51,10 @@ CATalyst 采用**纯只读知识平面**设计（不耦合实时 `win32com` 会�
 - `data/recipes/*.json` & `data/pitfalls.json`：运行时支持基于 mtime 的热加载与内存 FTS5 索引。
 
 ### 2.2 `dist/local/catalyst_docs.db`（可选离线文档扩展库）
-- `metadata`：记录 `catia_release`（如 `B27`）、`portable_relative_paths = true`、页数/条目统计；**不存储任何本机绝对路径**。
+- `docs_meta`：记录 `catia_release`（如 `B27`）、`portable_relative_paths = true`、页数/条目统计；**不存储任何本机绝对路径**。
 - `doc_pages` + `doc_pages_fts`（External Content FTS5）：通过块级递归遍历解析 `Bxxdoc/English/online/` HTML 为结构化 Markdown（支持 `<ol>` 有序步骤、`<kbd>`/`<b>` 行内语义与 GFM 数据表），并提取 TOC 层级、`<a name="ix-...">` 索引词、警告框、`linked_docs`、`linked_files` 与图片相对路径。
 - `catnls_entries` + `catnls_fts`：解析 `win_b64/resources/msgcatalog/*.CATNls` 文案与 `*.CATRsc` 快捷键（`.Accelerator`），通过 `entry_kind`（`option` / `header` / `accelerator` / `ui`）区分配置项、GUI Command Header ID 与快捷键（老库首次查询 `accelerators` 时自动增量自愈导入 `*.CATRsc`，无需重编 HTML）。
-- `samples` + `samples_fts`：文本样板存正文 + 相对路径；二进制 CAD 样板（`.CATPart`/`.CATProduct`/`.catalog` 等）仅索引元信息与相对路径。
+- `doc_samples` + `doc_samples_fts`：文本样板存正文 + 相对路径；二进制 CAD 样板（`.CATPart`/`.CATProduct`/`.catalog` 等）仅索引元信息与相对路径。
 - `doc_api_links`：官方样板宏与 HTML 用例文档的 COM API 反向索引表（存储 `interface_name`, `member_name`, `target_type`, `ref_id`, `rel_path`, `line_no`, `code_snippet`, `official_note`；支持自愈按需构建）。在 `get_catia_interface` 查询时自动挂载，解冻孤儿接口实战代码。
 
 ---
@@ -87,9 +87,9 @@ CATalyst 采用**纯只读知识平面**设计（不耦合实时 `win32com` 会�
    - **Samba / UNC 共享（可选）**：如 `\\nas-server\share\B27doc` → 返回 UNC `abs_path`，网络中断时自动捕获 `OSError` 优雅降级，全文检索不受影响。
    - **HTTP(S) 在线文档站（可选高级）**：如 `https://docs.example.com/B27doc`（支持直接粘贴 `.../CATIA_P3_default.htm` 首页，自动归一化至 `/English/online`）→ 零延迟拼接返回 `url` 字段（不填 `abs_path`）。
 3. **运行时路径还原**：`docs_db._join_portable_rel()` 将 `/` 或 `\` 统一拆分为路径段后调用 `Path.joinpath(*parts)`，输出当前 OS 原生绝对路径。
-3. **用户输入解析**：`local_config.parse_user_path()` 统一处理双引号/单引号、PowerShell 拖放 `& '...'` 前缀、POSIX 拖放 `\ ` 转义空格、`~` 家目录展开以及 `/` 与 `\` 混用。
-4. **MCP 配置文件（`mcp_config.json`）**：`command`、`args`、`env` 全部统一使用当前 OS 原生分隔符（Windows 为 `\`，macOS/Linux 为 `/`），通过 JSON 数组传参天然兼容含空格路径。
-5. **CHM 解包与空格处理**：
+4. **用户输入解析**：`local_config.parse_user_path()` 统一处理双引号/单引号、PowerShell 拖放 `& '...'` 前缀、POSIX 拖放 `\ ` 转义空格、`~` 家目录展开以及 `/` 与 `\` 混用。
+5. **MCP 配置文件（`mcp_config.json`）**：`command`、`args`、`env` 全部统一使用当前 OS 原生分隔符（Windows 为 `\`，macOS/Linux 为 `/`），通过 JSON 数组传参天然兼容含空格路径。
+6. **CHM 解包与空格处理**：
    - **优先 7-Zip**：通过 `subprocess` 参数列表传参（不经过 shell），天然支持源 CHM 与目标输出目录双双含空格。
    - **Windows `hh.exe`（仅用户显式同意或传 `--use-hh` 时启用）**：将 CHM 复制到无空格临时目录并用相对路径 `hh.exe -decompile out source.chm` 解包；若系统默认 `%TEMP%` 含空格则自动切换无空格目录或校验 8.3 短路径，避免 `hh.exe` 静默失败。
 

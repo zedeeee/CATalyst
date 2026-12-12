@@ -200,43 +200,47 @@ class TestChmUnpackerAndInstaller(unittest.TestCase):
                 f"install.ps1 must stay pure ASCII to avoid Windows PowerShell 5.1 codepage parsing bugs: {exc}"
             )
 
+    def _prepare_core_db_env(self):
+        """Ensure CATALYST_DB_PATH points to an existing or temporary synthetic core DB."""
+        project_root = Path(__file__).resolve().parent.parent
+        env = dict(os.environ)
+        real_db = project_root / "dist" / "catalyst.db"
+        if env.get("CATALYST_DB_PATH") or real_db.is_file():
+            return env, None
+
+        from tests.conftest import build_synthetic_core_db
+
+        tmp_dir_obj = tempfile.TemporaryDirectory()
+        synth_db = build_synthetic_core_db(Path(tmp_dir_obj.name) / "catalyst.db")
+        env["CATALYST_DB_PATH"] = str(synth_db)
+        return env, tmp_dir_obj
+
     def test_run_mcp_self_check_succeeds_under_default_card_mode(self):
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("CATALYST_OUTPUT_FORMAT", None)
-            res = installer.run_mcp_self_check(expect_docs_db=False)
+        env, tmp_dir_obj = self._prepare_core_db_env()
+        try:
+            with mock.patch.dict(os.environ, env, clear=True):
+                os.environ.pop("CATALYST_OUTPUT_FORMAT", None)
+                res = installer.run_mcp_self_check(expect_docs_db=False)
+        finally:
+            if tmp_dir_obj is not None:
+                import src.mcp.server as mcp_server
+
+                mcp_server._close_db_instance(mcp_server._db_instance, "CatalystDB")
+                mcp_server._db_instance = None
+                mcp_server._close_db_instance(mcp_server._docs_db_instance, "CatalystDocsDB")
+                mcp_server._docs_db_instance = None
+                tmp_dir_obj.cleanup()
         self.assertTrue(res["core_ok"])
         self.assertIn(res["active_tools"], (6, 10))
 
     def test_mcp_stdio_handshake_smoke(self):
         import asyncio
+        import subprocess
         import sys
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
 
         project_root = Path(__file__).resolve().parent.parent
-
-        async def _probe():
-            server_params = StdioServerParameters(
-                command=sys.executable,
-                args=["-m", "src.mcp.server"],
-                cwd=str(project_root),
-                env=dict(os.environ),
-            )
-            async with stdio_client(server_params) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    tools_resp = await session.list_tools()
-                    tool_names = {t.name for t in tools_resp.tools}
-                    call_resp = await session.call_tool(
-                        "get_catia_interface",
-                        {"name": "Pad", "member_name": "GetDirection"},
-                    )
-                    text = "".join(
-                        getattr(block, "text", "") for block in (call_resp.content or [])
-                    )
-                    return tool_names, text
-
-        tool_names, card_text = asyncio.run(_probe())
         expected_tools = {
             "get_catia_interface",
             "get_catia_usecases",
@@ -248,7 +252,59 @@ class TestChmUnpackerAndInstaller(unittest.TestCase):
             "get_catia_doc_page",
             "search_catia_settings",
             "search_catia_samples",
+            "verify_catia_script",
+            "get_catia_session_info",
+            "get_catia_interface_chain",
         }
+
+        # Windows asyncio requires socket.socketpair() for its self-pipe; restricted sandboxes
+        # that block loopback sockets hang inside new_event_loop(). Probe safely with timeout=2.
+        try:
+            subprocess.run(
+                [sys.executable, "-c", "import socket; s=socket.socketpair(); s[0].close(); s[1].close()"],
+                check=True,
+                timeout=2,
+                capture_output=True,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            import src.mcp.server as mcp_server
+
+            if hasattr(mcp_server.mcp, "_tool_manager"):
+                reg = {t.name for t in mcp_server.mcp._tool_manager.list_tools()}
+                self.assertTrue(expected_tools.issubset(reg))
+            self.skipTest("Loopback socketpair blocked by restricted sandbox; skipping live stdio subprocess handshake.")
+
+        env, tmp_dir_obj = self._prepare_core_db_env()
+
+        async def _probe():
+            server_params = StdioServerParameters(
+                command=sys.executable,
+                args=["-m", "src.mcp.server"],
+                cwd=str(project_root),
+                env=env,
+            )
+            async with stdio_client(server_params) as (read, write):
+                async with ClientSession(read, write) as session:
+                    await asyncio.wait_for(session.initialize(), timeout=10)
+                    tools_resp = await asyncio.wait_for(session.list_tools(), timeout=10)
+                    tool_names = {t.name for t in tools_resp.tools}
+                    call_resp = await asyncio.wait_for(
+                        session.call_tool(
+                            "get_catia_interface",
+                            {"name": "Pad", "member_name": "GetDirection"},
+                        ),
+                        timeout=10,
+                    )
+                    text = "".join(
+                        getattr(block, "text", "") for block in (call_resp.content or [])
+                    )
+                    return tool_names, text
+
+        try:
+            tool_names, card_text = asyncio.run(asyncio.wait_for(_probe(), timeout=20))
+        finally:
+            if tmp_dir_obj is not None:
+                tmp_dir_obj.cleanup()
         self.assertTrue(expected_tools.issubset(tool_names))
         self.assertTrue(card_text.startswith("# Pad"))
         self.assertIn("GetDirection", card_text)
